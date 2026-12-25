@@ -17,6 +17,8 @@ use crate::paths::to_native_path;
 
 pub const THUMB_MAX_WIDTH: u32 = 420;
 pub const THUMB_JPEG_QUALITY: u8 = 82;
+pub const DISPLAY_MAX_WIDTH: u32 = 1600;
+pub const DISPLAY_JPEG_QUALITY: u8 = 86;
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -71,6 +73,14 @@ pub fn thumb_file_path(cache_dir: &Path, cache_key: &str) -> PathBuf {
     cache_dir.join(format!("{}.jpg", cache_key))
 }
 
+pub fn cached_variant_path(cache_dir: &Path, cache_key: &str, max_width: u32) -> PathBuf {
+    if max_width == THUMB_MAX_WIDTH {
+        thumb_file_path(cache_dir, cache_key)
+    } else {
+        cache_dir.join(format!("{}_{}.jpg", cache_key, max_width))
+    }
+}
+
 fn image_format_from_ext(ext: &str) -> Option<ImageFormat> {
     match ext {
         "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
@@ -78,6 +88,8 @@ fn image_format_from_ext(ext: &str) -> Option<ImageFormat> {
         "webp" => Some(ImageFormat::WebP),
         "gif" => Some(ImageFormat::Gif),
         "bmp" => Some(ImageFormat::Bmp),
+        #[cfg(feature = "format-tiff")]
+        "tif" | "tiff" => Some(ImageFormat::Tiff),
         _ => None,
     }
 }
@@ -92,10 +104,16 @@ pub fn get_or_generate_thumbnail(
     max_width: u32,
 ) -> Result<Vec<u8>, VisorError> {
     fs::create_dir_all(cache_dir)?;
-    let target_path = thumb_file_path(cache_dir, &job.cache_key);
+    let target_path = cached_variant_path(cache_dir, &job.cache_key, max_width);
+    let quality = if max_width > THUMB_MAX_WIDTH {
+        DISPLAY_JPEG_QUALITY
+    } else {
+        THUMB_JPEG_QUALITY
+    };
 
     if target_path.is_file() {
         if let Ok(bytes) = fs::read(&target_path) {
+            touch_cache_mtime(&target_path);
             return Ok(bytes);
         }
     }
@@ -140,7 +158,7 @@ pub fn get_or_generate_thumbnail(
 
     let mut jpeg_bytes = Vec::with_capacity(32 * 1024);
     {
-        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, THUMB_JPEG_QUALITY);
+        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
         encoder
             .encode(
                 rgb_out.as_raw(),
@@ -169,6 +187,60 @@ pub fn get_or_generate_thumbnail(
         let _ = fs::remove_file(&tmp_path);
     });
 
+    Ok(jpeg_bytes)
+}
+
+/// Updates a cached thumbnail's modification time on cache hit so `prune_lru_cache`
+/// acts as true LRU rather than FIFO. Throttled to 60s to avoid excess metadata writes.
+fn touch_cache_mtime(path: &Path) {
+    const TOUCH_THROTTLE_SECS: u64 = 60;
+    let now = SystemTime::now();
+    let should_touch = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .map(|age| age.as_secs() >= TOUCH_THROTTLE_SECS)
+        .unwrap_or(true);
+    if should_touch {
+        if let Ok(file) = File::options().write(true).open(path) {
+            let _ = file.set_modified(now);
+        }
+    }
+}
+
+/// Transcodes a full-resolution image (e.g. TIFF when `format-tiff` is enabled)
+/// into an EXIF-oriented JPEG so WebKitGTK/WebView2 can render it in `<img>`.
+#[cfg(feature = "format-tiff")]
+pub fn transcode_to_browser_jpeg(
+    file_path_norm: &str,
+    extension: &str,
+    exif_orientation: i64,
+    quality: u8,
+) -> Result<Vec<u8>, VisorError> {
+    let source_path = to_native_path(file_path_norm);
+    let format = image_format_from_ext(extension).ok_or_else(|| {
+        VisorError::InvalidPath(format!("Formato no soportado para transcodificación: {}", extension))
+    })?;
+
+    let mut reader = image::ImageReader::open(&source_path)?;
+    reader.set_format(format);
+    let decoded = reader
+        .decode()
+        .map_err(|e| VisorError::Internal(format!("Error decodificando imagen: {}", e)))?;
+
+    let oriented = apply_exif_orientation(decoded, exif_orientation);
+    let rgb = oriented.to_rgb8();
+
+    let mut jpeg_bytes = Vec::with_capacity(64 * 1024);
+    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
+    encoder
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| VisorError::Internal(format!("Error codificando JPEG: {}", e)))?;
     Ok(jpeg_bytes)
 }
 
@@ -423,6 +495,42 @@ mod tests {
         assert_eq!(remaining, 2000);
         assert!(!f_old.exists());
         assert!(f_mid.exists());
+        assert!(f_new.exists());
+    }
+
+    #[test]
+    fn cache_hit_refreshes_mtime_for_true_lru_eviction() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let f_old = cache_dir.join("key_old.jpg");
+        let f_mid = cache_dir.join("key_mid.jpg");
+        let f_new = cache_dir.join("key_new.jpg");
+
+        let base = SystemTime::now() - Duration::from_secs(300);
+        for (path, offset_secs) in [(&f_old, 0u64), (&f_mid, 60u64), (&f_new, 120u64)] {
+            fs::write(path, vec![1u8; 1000]).unwrap();
+            let f = File::options().write(true).open(path).unwrap();
+            f.set_modified(base + Duration::from_secs(offset_secs))
+                .unwrap();
+        }
+
+        // Access `key_old` via cache hit so its mtime jumps to now (> 60s throttle).
+        let job = ThumbJob {
+            file_path_norm: String::new(),
+            extension: "jpg".to_string(),
+            cache_key: "key_old".to_string(),
+            exif_orientation: 1,
+        };
+        let bytes = get_or_generate_thumbnail(&cache_dir, &job, THUMB_MAX_WIDTH).unwrap();
+        assert_eq!(bytes.len(), 1000);
+
+        let (evicted, remaining) = prune_lru_cache(&cache_dir, 2100);
+        assert_eq!(evicted, 1);
+        assert_eq!(remaining, 2000);
+        assert!(f_old.exists(), "recently hit thumbnail should be kept");
+        assert!(!f_mid.exists(), "true LRU item should be evicted");
         assert!(f_new.exists());
     }
 

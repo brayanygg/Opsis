@@ -274,6 +274,9 @@ export default function App() {
     try {
       await invoke("regroup_library", { libraryId: selectedLibraryId });
       await refreshSeries(selectedLibraryId);
+      if (selectedSeriesId !== null) {
+        await refreshVolumes(selectedSeriesId);
+      }
     } catch (e) {
       setErrorMsg(String(e));
     }
@@ -417,7 +420,7 @@ export default function App() {
         <div className="brand">
           <span className="brand-dot" />
           <strong>Visor</strong>
-          <span className="badge">Fase 4 · Operaciones Seguras</span>
+          <span className="badge">v0.1.0 · Local-First</span>
         </div>
 
         <div className="view-switcher" role="tablist" aria-label="Modos de vista">

@@ -20,6 +20,7 @@ interface CascadeItemProps {
   width: number;
   height: number;
   platform?: string;
+  useDisplayRes: boolean;
   onOpenDetail: (index: number) => void;
 }
 
@@ -29,13 +30,18 @@ function CascadeItem({
   width,
   height,
   platform,
+  useDisplayRes,
   onOpenDetail,
 }: CascadeItemProps) {
   const [fullLoaded, setFullLoaded] = useState(false);
 
   useEffect(() => {
     setFullLoaded(false);
-  }, [img.id]);
+  }, [img.id, useDisplayRes]);
+
+  const targetSrc = useDisplayRes
+    ? buildMediaUrl("thumb", img.id, platform, "display")
+    : buildMediaUrl("img", img.id, platform);
 
   return (
     <div
@@ -54,10 +60,10 @@ function CascadeItem({
           decoding="async"
         />
       )}
-      {/* Full-resolution image (unmounted automatically when leaving viewport) */}
+      {/* Primary reading image (1600px optimized JPEG or original full-res) */}
       <img
         className={`cascade-img cascade-full ${fullLoaded ? "is-loaded" : ""}`}
-        src={buildMediaUrl("img", img.id, platform)}
+        src={targetSrc}
         alt={img.fileName}
         decoding="async"
         onLoad={() => setFullLoaded(true)}
@@ -72,6 +78,7 @@ function CascadeItem({
 export function CascadeView({ images, platform, onOpenDetail }: CascadeViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(900);
+  const [useDisplayRes, setUseDisplayRes] = useState(true);
   const prevRenderWidthRef = useRef<number>(900);
 
   const renderWidth = useMemo(
@@ -196,6 +203,7 @@ export function CascadeView({ images, platform, onOpenDetail }: CascadeViewProps
                   width={renderWidth}
                   height={itemHeight}
                   platform={platform}
+                  useDisplayRes={useDisplayRes}
                   onOpenDetail={onOpenDetail}
                 />
               </div>
@@ -209,6 +217,13 @@ export function CascadeView({ images, platform, onOpenDetail }: CascadeViewProps
           <span>
             {currentVisibleIndex} / {images.length}
           </span>
+          <button
+            className="btn btn-xs"
+            title="Alterna entre resolución intermedia de 1600px (menor RAM en WebKitGTK) y archivo original"
+            onClick={() => setUseDisplayRes((prev) => !prev)}
+          >
+            {useDisplayRes ? "1600px (Fluido)" : "Original"}
+          </button>
           <button
             className="btn btn-xs"
             onClick={() => {

@@ -5,7 +5,9 @@ use tauri::http::{header, Request, Response, StatusCode};
 use crate::db::Database;
 use crate::metadata::mime_type_for_extension;
 use crate::paths::to_native_path;
-use crate::thumbnails::{get_or_generate_thumbnail, ThumbJob, THUMB_MAX_WIDTH};
+use crate::thumbnails::{
+    get_or_generate_thumbnail, ThumbJob, DISPLAY_MAX_WIDTH, THUMB_MAX_WIDTH,
+};
 
 /// Handles custom URI scheme requests for `img://localhost/{image_id}` and
 /// `thumb://localhost/{image_id}`.
@@ -38,19 +40,41 @@ pub fn handle_media_request(
         return binary_response(StatusCode::OK, "image/svg+xml", svg.into_bytes());
     }
 
-    // For `thumb://`, serve cached JPEG thumbnail or generate it on-demand (with EXIF rotation).
+    // For `thumb://`, serve cached JPEG thumbnail (`420px`) or display-resolution
+    // JPEG (`1600px` when `?size=display` is requested for ultra-smooth Cascade scrolling).
     if is_thumb && !thumb_cache_key.is_empty() {
+        let wants_display = request
+            .uri()
+            .query()
+            .map(|q| q.split('&').any(|kv| kv == "size=display"))
+            .unwrap_or(false);
+        let max_width = if wants_display {
+            DISPLAY_MAX_WIDTH
+        } else {
+            THUMB_MAX_WIDTH
+        };
         let job = ThumbJob {
             file_path_norm: file_path_norm.clone(),
             extension: ext.clone(),
             cache_key: thumb_cache_key,
             exif_orientation,
         };
-        match get_or_generate_thumbnail(thumb_cache_dir, &job, THUMB_MAX_WIDTH) {
+        match get_or_generate_thumbnail(thumb_cache_dir, &job, max_width) {
             Ok(bytes) => return binary_response(StatusCode::OK, "image/jpeg", bytes),
             Err(_) => {
                 // Fall back to serving original bytes if thumbnail encoder couldn't handle it.
             }
+        }
+    }
+
+    // WebKitGTK/WebView2 do not natively render TIFF in `<img>`. When `format-tiff`
+    // is enabled, transcode full-size TIFF requests into EXIF-oriented JPEG.
+    #[cfg(feature = "format-tiff")]
+    if !is_thumb && matches!(ext.as_str(), "tif" | "tiff") {
+        if let Ok(bytes) =
+            crate::thumbnails::transcode_to_browser_jpeg(&file_path_norm, &ext, exif_orientation, 92)
+        {
+            return binary_response(StatusCode::OK, "image/jpeg", bytes);
         }
     }
 
@@ -203,5 +227,43 @@ mod tests {
             .unwrap();
         let res = handle_media_request(&db, &cache_dir, req, false);
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(feature = "format-tiff")]
+    #[test]
+    fn protocol_transcodes_tiff_to_jpeg_when_feature_enabled() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let lib_dir = tmp.path().join("lib");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let img = image::ImageBuffer::from_fn(8, 8, |x, y| {
+            image::Rgb([(x * 30) as u8, (y * 30) as u8, 200])
+        });
+        img.save_with_format(lib_dir.join("sample.tiff"), image::ImageFormat::Tiff)
+            .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let cancel = AtomicBool::new(false);
+        scan_library(&db, &lib_dir, &cancel, false, |_| {}).unwrap();
+
+        let libs = db.list_libraries().unwrap();
+        let series = db.list_series(libs[0].id).unwrap();
+        let vols = db.list_volumes(series[0].id).unwrap();
+        let imgs = db.list_images(vols[0].id).unwrap();
+        assert_eq!(imgs[0].format_status, "ok");
+
+        let req = Request::builder()
+            .uri(format!("img://localhost/{}", imgs[0].id))
+            .body(Vec::new())
+            .unwrap();
+        let res = handle_media_request(&db, &cache_dir, req, false);
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/jpeg"
+        );
+        assert!(res.body().starts_with(&[0xFF, 0xD8]));
     }
 }

@@ -1,12 +1,12 @@
-mod db;
-mod file_ops;
-mod metadata;
-mod models;
-mod paths;
-mod protocol;
-mod scanner;
-mod sequence;
-mod thumbnails;
+pub mod db;
+pub mod file_ops;
+pub mod metadata;
+pub mod models;
+pub mod paths;
+pub mod protocol;
+pub mod scanner;
+pub mod sequence;
+pub mod thumbnails;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -7,17 +7,20 @@
 export function buildMediaUrl(
   scheme: "img" | "thumb",
   imageId: number,
-  platform?: string
+  platform?: string,
+  size?: "thumb" | "display"
 ): string {
   const isWindows =
     platform === "windows" ||
     (typeof navigator !== "undefined" &&
       /windows/i.test(navigator.userAgent));
 
+  const query = scheme === "thumb" && size === "display" ? "?size=display" : "";
+
   if (isWindows) {
-    return `http://${scheme}.localhost/${imageId}`;
+    return `http://${scheme}.localhost/${imageId}${query}`;
   }
-  return `${scheme}://localhost/${imageId}`;
+  return `${scheme}://localhost/${imageId}${query}`;
 }
 
 export function formatBytes(bytes: number): string {

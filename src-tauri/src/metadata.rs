@@ -18,6 +18,10 @@ pub struct ImageMetadata {
 
 /// Core formats guaranteed to be indexed and served cleanly.
 pub fn is_core_image_ext(ext: &str) -> bool {
+    #[cfg(feature = "format-tiff")]
+    if matches!(ext, "tif" | "tiff") {
+        return true;
+    }
     matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp")
 }
 

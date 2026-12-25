@@ -819,7 +819,11 @@ pub fn revert_batch(db: &Database, batch_id: &str) -> Result<BatchExecutionResul
         let mut stmt = conn.prepare(
             "SELECT op_order, source_path, target_path, temp_path, status
              FROM file_operations_journal
-             WHERE batch_id = ?1 AND status IN ('applied', 'staged')
+             WHERE batch_id = ?1
+               AND (
+                   status IN ('applied', 'staged')
+                   OR (status = 'failed' AND temp_path IS NOT NULL)
+               )
              ORDER BY op_order DESC",
         )?;
         let iter = stmt.query_map(params![batch_id], |r| {
@@ -853,6 +857,18 @@ pub fn revert_batch(db: &Database, batch_id: &str) -> Result<BatchExecutionResul
 
     // Phase A (for any row that had a temp_path / cycle): move current path -> revert temp path.
     for row in &rows {
+        // Recover failed Phase B cycle rows only if their staged temp file is still on disk.
+        if row.status == "failed" {
+            let Some(tmp) = row.temp_path.as_deref() else {
+                continue;
+            };
+            if !to_native_path(tmp).is_file() {
+                continue;
+            }
+            staged_rev.push((row, tmp.to_string()));
+            continue;
+        }
+
         let cur_norm = if row.status == "staged" {
             row.temp_path.as_deref().unwrap_or(&row.source_path)
         } else {
@@ -1303,5 +1319,55 @@ mod tests {
         assert_eq!(res.failed, 1);
         assert!(src_file.exists()); // Original file untouched!
         assert!(!dst_dir.join("a.png").exists());
+    }
+
+    #[test]
+    fn revert_batch_recovers_failed_phase_b_cycle_file_stranded_in_temp_path() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("Recover");
+        fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("01.png");
+        let staged = dir.join(".visor_tmp_recover_0.png");
+        let target = dir.join("02.png");
+        let payload = tiny_png_with_tag(0x55);
+        // Simulate Phase A having moved 01.png -> temp_path before Phase B failed.
+        fs::write(&staged, &payload).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let batch_id = "batch-recover-test";
+        let orig_norm = normalize_path_str(&orig);
+        let staged_norm = normalize_path_str(&staged);
+        let target_norm = normalize_path_str(&target);
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO operation_batches (id, op_type, status, total_ops, created_at)
+                 VALUES (?1, 'rename', 'partial_failed', 1, ?2)",
+                params![batch_id, now_ms()],
+            )?;
+            conn.execute(
+                "INSERT INTO file_operations_journal (
+                    batch_id, op_order, op_type, source_path, target_path, temp_path,
+                    expected_size_bytes, expected_mtime_ms, status, error_message, created_at
+                ) VALUES (?1, 0, 'rename', ?2, ?3, ?4, ?5, 0, 'failed', 'simulated error', ?6)",
+                params![
+                    batch_id,
+                    orig_norm,
+                    target_norm,
+                    staged_norm,
+                    payload.len() as i64,
+                    now_ms()
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let rev = revert_batch(&db, batch_id).unwrap();
+        assert_eq!(rev.status, "reverted");
+        assert_eq!(rev.applied, 1);
+        assert_eq!(rev.failed, 0);
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&orig).unwrap(), payload);
     }
 }
