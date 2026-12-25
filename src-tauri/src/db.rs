@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -5,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{ImageDto, LibraryDto, SeriesDto, VisorError, VolumeDto};
+use crate::sequence::{fold_ascii_lower, parse_folder_sequence};
 
 #[derive(Clone)]
 pub struct Database {
@@ -65,6 +67,7 @@ impl Database {
                 parent_context TEXT NOT NULL DEFAULT '',
                 cover_image_id INTEGER,
                 is_auto_grouped INTEGER NOT NULL DEFAULT 0,
+                grouping_locked INTEGER NOT NULL DEFAULT 0,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 FOREIGN KEY (library_id) REFERENCES libraries(id) ON DELETE CASCADE
@@ -143,6 +146,33 @@ impl Database {
                 ON file_operations_journal(batch_id, op_order);
             ",
         )?;
+        Self::ensure_column_exists(
+            conn,
+            "series",
+            "grouping_locked",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Ok(())
+    }
+
+    fn ensure_column_exists(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> Result<(), VisorError> {
+        let pragma = format!("PRAGMA table_info({})", table);
+        let mut stmt = conn.prepare(&pragma)?;
+        let existing: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !existing.iter().any(|c| c == column) {
+            let alter = format!(
+                "ALTER TABLE {} ADD COLUMN {} {}",
+                table, column, definition
+            );
+            conn.execute(&alter, [])?;
+        }
         Ok(())
     }
 
@@ -216,7 +246,8 @@ impl Database {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT s.id, s.library_id, s.display_name, s.normalized_key,
-                        s.parent_context, s.cover_image_id, s.is_auto_grouped, s.sort_order,
+                        s.parent_context, s.cover_image_id, s.is_auto_grouped,
+                        s.grouping_locked, s.sort_order,
                         (SELECT COUNT(*) FROM volumes v WHERE v.series_id = s.id),
                         (SELECT COUNT(*) FROM images i
                            JOIN volumes v ON v.id = i.volume_id
@@ -246,10 +277,11 @@ impl Database {
                         parent_context: row.get(4)?,
                         cover_image_id: row.get(5)?,
                         is_auto_grouped: row.get::<_, i64>(6)? != 0,
-                        sort_order: row.get(7)?,
-                        volume_count: row.get(8)?,
-                        image_count: row.get(9)?,
-                        effective_cover_image_id: row.get(10)?,
+                        grouping_locked: row.get::<_, i64>(7)? != 0,
+                        sort_order: row.get(8)?,
+                        volume_count: row.get(9)?,
+                        image_count: row.get(10)?,
+                        effective_cover_image_id: row.get(11)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -270,7 +302,11 @@ impl Database {
                               WHERE i.volume_id = v.id
                               ORDER BY COALESCE(i.custom_order, i.sort_index) ASC, i.id ASC
                               LIMIT 1)
-                        ) AS effective_cover_image_id
+                        ) AS effective_cover_image_id,
+                        EXISTS(
+                            SELECT 1 FROM images i
+                             WHERE i.volume_id = v.id AND i.custom_order IS NOT NULL
+                        ) AS has_custom_order
                  FROM volumes v
                  WHERE v.series_id = ?1
                  ORDER BY v.order_index ASC, v.folder_name COLLATE NOCASE ASC",
@@ -287,6 +323,7 @@ impl Database {
                         file_count: row.get(6)?,
                         cover_image_id: row.get(7)?,
                         effective_cover_image_id: row.get(8)?,
+                        has_custom_order: row.get::<_, i64>(9)? != 0,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -348,6 +385,341 @@ impl Database {
             Ok(row)
         })
     }
+
+    /// Persists a manual drag-and-drop image order inside a volume (`custom_order = 0..n`).
+    /// Never touches files on disk; automatically updates default cover when slot #0 changes.
+    pub fn reorder_images(
+        &self,
+        volume_id: i64,
+        ordered_image_ids: &[i64],
+    ) -> Result<(), VisorError> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let existing: HashSet<i64> = {
+                let mut stmt = tx.prepare("SELECT id FROM images WHERE volume_id = ?1")?;
+                let rows = stmt.query_map(params![volume_id], |r| r.get::<_, i64>(0))?;
+                rows.collect::<Result<HashSet<_>, _>>()?
+            };
+            if existing.len() != ordered_image_ids.len() {
+                return Err(VisorError::InvalidPath(
+                    "La lista de imágenes no coincide con el contenido del volumen".into(),
+                ));
+            }
+            for &id in ordered_image_ids {
+                if !existing.contains(&id) {
+                    return Err(VisorError::InvalidPath(format!(
+                        "La imagen {} no pertenece al volumen {}",
+                        id, volume_id
+                    )));
+                }
+            }
+            for (pos, &image_id) in ordered_image_ids.iter().enumerate() {
+                tx.execute(
+                    "UPDATE images SET custom_order = ?1 WHERE id = ?2 AND volume_id = ?3",
+                    params![pos as i64, image_id, volume_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Clears manual `custom_order` values for a volume, returning it to automatic natural sort.
+    pub fn reset_volume_custom_order(&self, volume_id: i64) -> Result<(), VisorError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE images SET custom_order = NULL WHERE volume_id = ?1",
+                params![volume_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Merges one or more source series into `target_series_id` inside the same library.
+    /// Locks grouping (`grouping_locked = 1`, `is_auto_grouped = 0`) so re-scans never undo it.
+    pub fn merge_series(
+        &self,
+        target_series_id: i64,
+        source_series_ids: &[i64],
+    ) -> Result<(), VisorError> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let target_library: i64 = tx.query_row(
+                "SELECT library_id FROM series WHERE id = ?1",
+                params![target_series_id],
+                |r| r.get(0),
+            )?;
+
+            let mut moved_any = false;
+            for &src_id in source_series_ids {
+                if src_id == target_series_id {
+                    continue;
+                }
+                let src_library: Option<i64> = tx
+                    .query_row(
+                        "SELECT library_id FROM series WHERE id = ?1",
+                        params![src_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if src_library != Some(target_library) {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE volumes SET series_id = ?1 WHERE series_id = ?2",
+                    params![target_series_id, src_id],
+                )?;
+                tx.execute("DELETE FROM series WHERE id = ?1", params![src_id])?;
+                moved_any = true;
+            }
+
+            if moved_any {
+                tx.execute(
+                    "UPDATE series SET is_auto_grouped = 0, grouping_locked = 1 WHERE id = ?1",
+                    params![target_series_id],
+                )?;
+                reindex_series_volumes_tx(&tx, target_series_id)?;
+            }
+
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Separates a volume out of a multi-volume series into its own locked 1-volume series.
+    /// Returns the newly created `series_id`.
+    pub fn split_volume_to_new_series(&self, volume_id: i64) -> Result<i64, VisorError> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let (old_series_id, folder_name): (i64, String) = tx.query_row(
+                "SELECT series_id, folder_name FROM volumes WHERE id = ?1",
+                params![volume_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let vol_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM volumes WHERE series_id = ?1",
+                params![old_series_id],
+                |r| r.get(0),
+            )?;
+            if vol_count <= 1 {
+                return Err(VisorError::InvalidPath(
+                    "Este volumen ya está en su propia serie".into(),
+                ));
+            }
+            let (library_id, parent_context): (i64, String) = tx.query_row(
+                "SELECT library_id, parent_context FROM series WHERE id = ?1",
+                params![old_series_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+
+            let norm_key = fold_ascii_lower(&folder_name);
+            tx.execute(
+                "INSERT INTO series (
+                    library_id, display_name, normalized_key, parent_context,
+                    is_auto_grouped, grouping_locked, sort_order, created_at
+                ) VALUES (?1, ?2, ?3, ?4, 0, 1, 0, ?5)",
+                params![library_id, folder_name, norm_key, parent_context, now_ms()],
+            )?;
+            let new_series_id = tx.last_insert_rowid();
+
+            tx.execute(
+                "UPDATE volumes SET series_id = ?1, order_index = 0 WHERE id = ?2",
+                params![new_series_id, volume_id],
+            )?;
+
+            // Lock the old series so automatic re-grouping won't immediately pull the volume back in.
+            tx.execute(
+                "UPDATE series SET is_auto_grouped = 0, grouping_locked = 1 WHERE id = ?1",
+                params![old_series_id],
+            )?;
+
+            // Clear old series manual cover if it pointed to an image inside the split volume.
+            tx.execute(
+                "UPDATE series SET cover_image_id = NULL
+                 WHERE id = ?1 AND cover_image_id IN (
+                     SELECT id FROM images WHERE volume_id = ?2
+                 )",
+                params![old_series_id, volume_id],
+            )?;
+
+            reindex_series_volumes_tx(&tx, old_series_id)?;
+            tx.commit()?;
+            Ok(new_series_id)
+        })
+    }
+
+    /// Triggers conservative automatic grouping of sequential folders in a library.
+    /// Respects all series with `grouping_locked = 1`.
+    pub fn regroup_library(&self, library_id: i64) -> Result<usize, VisorError> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let groups = auto_group_library_series_tx(&tx, library_id)?;
+            tx.commit()?;
+            Ok(groups)
+        })
+    }
+}
+
+fn reindex_series_volumes_tx(tx: &rusqlite::Transaction<'_>, series_id: i64) -> Result<(), VisorError> {
+    let mut vols: Vec<(i64, String)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, folder_name FROM volumes WHERE series_id = ?1")?;
+        let rows = stmt.query_map(params![series_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    vols.sort_by(|a, b| {
+        let pa = parse_folder_sequence(&a.1);
+        let pb = parse_folder_sequence(&b.1);
+        pa.index_value
+            .unwrap_or(u64::MAX)
+            .cmp(&pb.index_value.unwrap_or(u64::MAX))
+            .then_with(|| pa.index_suffix.cmp(&pb.index_suffix))
+            .then_with(|| fold_ascii_lower(&a.1).cmp(&fold_ascii_lower(&b.1)))
+    });
+
+    for (idx, (vid, _)) in vols.iter().enumerate() {
+        tx.execute(
+            "UPDATE volumes SET order_index = ?1 WHERE id = ?2",
+            params![idx as i64, vid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Conservatively groups sequential folders inside `library_id` that are NOT locked
+/// (`grouping_locked = 0`).
+///
+/// A group is only formed when **2 or more volumes** share `(parent_context, normalized_base)`
+/// AND have **distinct** sequence indices. This prevents merging unrelated folders or
+/// nested folders like `Obra/Tomo 1/Cap 01` and `Obra/Tomo 2/Cap 01`.
+pub fn auto_group_library_series_tx(
+    tx: &rusqlite::Transaction<'_>,
+    library_id: i64,
+) -> Result<usize, VisorError> {
+    #[derive(Clone)]
+    struct EligibleVolume {
+        volume_id: i64,
+        series_id: i64,
+        folder_name: String,
+        display_base: String,
+        index_value: u64,
+        index_suffix: Option<char>,
+    }
+
+    let rows: Vec<(i64, i64, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT v.id, v.series_id, v.folder_name, s.parent_context
+             FROM volumes v
+             JOIN series s ON s.id = v.series_id
+             WHERE s.library_id = ?1 AND s.grouping_locked = 0",
+        )?;
+        let iter = stmt.query_map(params![library_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        iter.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut buckets: HashMap<(String, String), Vec<EligibleVolume>> = HashMap::new();
+    for (vid, sid, folder_name, parent_context) in rows {
+        let parsed = parse_folder_sequence(&folder_name);
+        if !parsed.is_grouped_candidate {
+            continue;
+        }
+        let Some(idx_val) = parsed.index_value else {
+            continue;
+        };
+        let key = (parent_context, parsed.normalized_base);
+        buckets.entry(key).or_default().push(EligibleVolume {
+            volume_id: vid,
+            series_id: sid,
+            folder_name,
+            display_base: parsed.display_base,
+            index_value: idx_val,
+            index_suffix: parsed.index_suffix,
+        });
+    }
+
+    let mut grouped_count = 0usize;
+    for ((parent_context, norm_base), mut items) in buckets {
+        if items.len() < 2 {
+            continue;
+        }
+        // Require distinct sequence indices to reduce false positives.
+        let distinct_indices: HashSet<(u64, Option<char>)> = items
+            .iter()
+            .map(|i| (i.index_value, i.index_suffix))
+            .collect();
+        if distinct_indices.len() < 2 {
+            continue;
+        }
+
+        items.sort_by(|a, b| {
+            a.index_value
+                .cmp(&b.index_value)
+                .then_with(|| a.index_suffix.cmp(&b.index_suffix))
+                .then_with(|| fold_ascii_lower(&a.folder_name).cmp(&fold_ascii_lower(&b.folder_name)))
+        });
+
+        let display_name = items[0].display_base.clone();
+        // Reuse an unlocked series that already matches this base key if present,
+        // otherwise reuse the first item's series.
+        let existing_target: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM series
+                 WHERE library_id = ?1 AND parent_context = ?2 AND normalized_key = ?3
+                   AND grouping_locked = 0
+                 ORDER BY id ASC LIMIT 1",
+                params![library_id, parent_context, norm_base],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let target_series_id = match existing_target {
+            Some(id) => {
+                tx.execute(
+                    "UPDATE series SET display_name = ?1, normalized_key = ?2, is_auto_grouped = 1
+                     WHERE id = ?3",
+                    params![display_name, norm_base, id],
+                )?;
+                id
+            }
+            None => {
+                let first_sid = items[0].series_id;
+                tx.execute(
+                    "UPDATE series SET display_name = ?1, normalized_key = ?2, is_auto_grouped = 1
+                     WHERE id = ?3",
+                    params![display_name, norm_base, first_sid],
+                )?;
+                first_sid
+            }
+        };
+
+        let mut old_series_ids: HashSet<i64> = HashSet::new();
+        for (order_idx, item) in items.iter().enumerate() {
+            if item.series_id != target_series_id {
+                old_series_ids.insert(item.series_id);
+            }
+            tx.execute(
+                "UPDATE volumes SET series_id = ?1, order_index = ?2 WHERE id = ?3",
+                params![target_series_id, order_idx as i64, item.volume_id],
+            )?;
+        }
+
+        // Remove any unlocked series left empty after moving their volumes.
+        for old_sid in old_series_ids {
+            tx.execute(
+                "DELETE FROM series
+                 WHERE id = ?1 AND grouping_locked = 0
+                   AND NOT EXISTS (SELECT 1 FROM volumes v WHERE v.series_id = ?1)",
+                params![old_sid],
+            )?;
+        }
+
+        grouped_count += 1;
+    }
+
+    Ok(grouped_count)
 }
 
 pub fn now_ms() -> i64 {

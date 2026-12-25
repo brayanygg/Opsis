@@ -17,6 +17,7 @@ export interface SeriesDto {
   coverImageId: number | null;
   effectiveCoverImageId: number | null;
   isAutoGrouped: boolean;
+  groupingLocked: boolean;
   sortOrder: number;
   volumeCount: number;
   imageCount: number;
@@ -32,6 +33,7 @@ export interface VolumeDto {
   fileCount: number;
   coverImageId: number | null;
   effectiveCoverImageId: number | null;
+  hasCustomOrder: boolean;
 }
 
 export interface ImageDto {

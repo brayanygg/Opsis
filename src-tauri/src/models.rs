@@ -48,6 +48,7 @@ pub struct SeriesDto {
     pub cover_image_id: Option<i64>,
     pub effective_cover_image_id: Option<i64>,
     pub is_auto_grouped: bool,
+    pub grouping_locked: bool,
     pub sort_order: i64,
     pub volume_count: i64,
     pub image_count: i64,
@@ -65,6 +66,7 @@ pub struct VolumeDto {
     pub file_count: i64,
     pub cover_image_id: Option<i64>,
     pub effective_cover_image_id: Option<i64>,
+    pub has_custom_order: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

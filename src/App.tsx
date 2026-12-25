@@ -25,11 +25,44 @@ export default function App() {
   const [previewImage, setPreviewImage] = useState<ImageDto | null>(null);
   const [followSymlinks, setFollowSymlinks] = useState(false);
 
+  const [mergeSelection, setMergeSelection] = useState<number[]>([]);
+  const [dragImageId, setDragImageId] = useState<number | null>(null);
+  const [dragOverImageId, setDragOverImageId] = useState<number | null>(null);
+
   const [isScanning, setIsScanning] = useState(false);
   const [progress, setProgress] = useState<ScanProgressPayload | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const platform = appInfo?.platform;
+
+  const refreshSeries = useCallback(async (libId: number) => {
+    const list = await invoke<SeriesDto[]>("list_series", { libraryId: libId });
+    setSeriesList(list);
+    setSelectedSeriesId((prev) =>
+      prev && list.some((s) => s.id === prev)
+        ? prev
+        : list.length > 0
+          ? list[0].id
+          : null
+    );
+  }, []);
+
+  const refreshVolumes = useCallback(async (seriesId: number) => {
+    const list = await invoke<VolumeDto[]>("list_volumes", { seriesId });
+    setVolumes(list);
+    setSelectedVolumeId((prev) =>
+      prev && list.some((v) => v.id === prev)
+        ? prev
+        : list.length > 0
+          ? list[0].id
+          : null
+    );
+  }, []);
+
+  const refreshImages = useCallback(async (volumeId: number) => {
+    const list = await invoke<ImageDto[]>("list_images", { volumeId });
+    setImages(list);
+  }, []);
 
   const refreshLibraries = useCallback(async (preferredId?: number | null) => {
     const libs = await invoke<LibraryDto[]>("list_libraries");
@@ -88,21 +121,12 @@ export default function App() {
     if (selectedLibraryId === null) {
       setSeriesList([]);
       setSelectedSeriesId(null);
+      setMergeSelection([]);
       return;
     }
-    invoke<SeriesDto[]>("list_series", { libraryId: selectedLibraryId })
-      .then((list) => {
-        setSeriesList(list);
-        setSelectedSeriesId((prev) =>
-          prev && list.some((s) => s.id === prev)
-            ? prev
-            : list.length > 0
-              ? list[0].id
-              : null
-        );
-      })
-      .catch((e) => setErrorMsg(String(e)));
-  }, [selectedLibraryId, libraries]);
+    setMergeSelection([]);
+    refreshSeries(selectedLibraryId).catch((e) => setErrorMsg(String(e)));
+  }, [selectedLibraryId, libraries, refreshSeries]);
 
   useEffect(() => {
     if (selectedSeriesId === null) {
@@ -110,29 +134,16 @@ export default function App() {
       setSelectedVolumeId(null);
       return;
     }
-    invoke<VolumeDto[]>("list_volumes", { seriesId: selectedSeriesId })
-      .then((list) => {
-        setVolumes(list);
-        setSelectedVolumeId((prev) =>
-          prev && list.some((v) => v.id === prev)
-            ? prev
-            : list.length > 0
-              ? list[0].id
-              : null
-        );
-      })
-      .catch((e) => setErrorMsg(String(e)));
-  }, [selectedSeriesId]);
+    refreshVolumes(selectedSeriesId).catch((e) => setErrorMsg(String(e)));
+  }, [selectedSeriesId, refreshVolumes]);
 
   useEffect(() => {
     if (selectedVolumeId === null) {
       setImages([]);
       return;
     }
-    invoke<ImageDto[]>("list_images", { volumeId: selectedVolumeId })
-      .then(setImages)
-      .catch((e) => setErrorMsg(String(e)));
-  }, [selectedVolumeId, volumes]);
+    refreshImages(selectedVolumeId).catch((e) => setErrorMsg(String(e)));
+  }, [selectedVolumeId, volumes, refreshImages]);
 
   const handleAddFolder = async () => {
     setErrorMsg(null);
@@ -185,6 +196,113 @@ export default function App() {
     }
   };
 
+  const toggleMergeSelection = (seriesId: number) => {
+    setMergeSelection((prev) =>
+      prev.includes(seriesId)
+        ? prev.filter((id) => id !== seriesId)
+        : [...prev, seriesId]
+    );
+  };
+
+  const handleMergeSelected = async () => {
+    if (mergeSelection.length < 2 || selectedLibraryId === null) return;
+    const [targetId, ...sourceIds] = mergeSelection;
+    try {
+      await invoke("merge_series", {
+        targetSeriesId: targetId,
+        sourceSeriesIds: sourceIds,
+      });
+      setMergeSelection([]);
+      setSelectedSeriesId(targetId);
+      await refreshSeries(selectedLibraryId);
+      await refreshVolumes(targetId);
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleRegroupLibrary = async () => {
+    if (selectedLibraryId === null) return;
+    try {
+      await invoke("regroup_library", { libraryId: selectedLibraryId });
+      await refreshSeries(selectedLibraryId);
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleSplitVolume = async (volumeId: number) => {
+    if (selectedLibraryId === null) return;
+    try {
+      const newSeriesId = await invoke<number>("split_volume", { volumeId });
+      await refreshSeries(selectedLibraryId);
+      setSelectedSeriesId(newSeriesId);
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleDropImage = async (targetImageId: number) => {
+    const sourceId = dragImageId;
+    setDragImageId(null);
+    setDragOverImageId(null);
+    if (
+      sourceId === null ||
+      sourceId === targetImageId ||
+      selectedVolumeId === null ||
+      selectedSeriesId === null ||
+      selectedLibraryId === null
+    ) {
+      return;
+    }
+
+    const current = [...images];
+    const fromIdx = current.findIndex((i) => i.id === sourceId);
+    const toIdx = current.findIndex((i) => i.id === targetImageId);
+    if (fromIdx === -1 || toIdx === -1) return;
+
+    const [moved] = current.splice(fromIdx, 1);
+    current.splice(toIdx, 0, moved);
+    setImages(current);
+
+    try {
+      await invoke("reorder_images", {
+        volumeId: selectedVolumeId,
+        orderedImageIds: current.map((i) => i.id),
+      });
+      await refreshVolumes(selectedSeriesId);
+      await refreshSeries(selectedLibraryId);
+    } catch (e) {
+      setErrorMsg(String(e));
+      await refreshImages(selectedVolumeId);
+    }
+  };
+
+  const handleResetOrder = async () => {
+    if (
+      selectedVolumeId === null ||
+      selectedSeriesId === null ||
+      selectedLibraryId === null
+    ) {
+      return;
+    }
+    try {
+      await invoke("reset_volume_custom_order", { volumeId: selectedVolumeId });
+      await refreshImages(selectedVolumeId);
+      await refreshVolumes(selectedSeriesId);
+      await refreshSeries(selectedLibraryId);
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const activeVolume = volumes.find((v) => v.id === selectedVolumeId) ?? null;
+  const confidenceTier = (score: number) => {
+    if (score >= 0.8) return { label: "Alta", cls: "conf-high" };
+    if (score >= 0.5) return { label: "Media", cls: "conf-medium" };
+    return { label: "Baja", cls: "conf-low" };
+  };
+
   const pct =
     progress && progress.totalDiscovered > 0
       ? Math.min(
@@ -199,7 +317,7 @@ export default function App() {
         <div className="brand">
           <span className="brand-dot" />
           <strong>Visor</strong>
-          <span className="badge">Fase 1 · Base y Escaneo</span>
+          <span className="badge">Fase 2 · Secuencias y Agrupación</span>
         </div>
 
         <div className="topbar-actions">
@@ -311,13 +429,41 @@ export default function App() {
           </section>
 
           <section>
-            <h3>Carpetas / Series ({seriesList.length})</h3>
+            <div className="section-head">
+              <h3>Carpetas / Series ({seriesList.length})</h3>
+              {selectedLibraryId !== null && seriesList.length > 1 && (
+                <button
+                  className="btn-tiny"
+                  onClick={handleRegroupLibrary}
+                  title="Re-agrupar carpetas secuenciales (respeta series manuales)"
+                >
+                  Auto
+                </button>
+              )}
+            </div>
+            {mergeSelection.length >= 2 && (
+              <div className="merge-bar">
+                <span>{mergeSelection.length} seleccionadas</span>
+                <button className="btn btn-primary btn-xs" onClick={handleMergeSelected}>
+                  Fusionar series
+                </button>
+              </div>
+            )}
             <ul className="nav-list">
               {seriesList.map((s) => (
                 <li
                   key={s.id}
                   className={selectedSeriesId === s.id ? "active" : ""}
                 >
+                  {seriesList.length > 1 && (
+                    <input
+                      type="checkbox"
+                      className="merge-check"
+                      checked={mergeSelection.includes(s.id)}
+                      onChange={() => toggleMergeSelection(s.id)}
+                      title="Seleccionar para fusionar series"
+                    />
+                  )}
                   <button
                     className="nav-item"
                     onClick={() => setSelectedSeriesId(s.id)}
@@ -338,7 +484,10 @@ export default function App() {
                       <span className="nav-title">{s.displayName}</span>
                       <span className="nav-meta">
                         {s.parentContext ? `${s.parentContext} · ` : ""}
+                        {s.volumeCount > 1 ? `${s.volumeCount} vols · ` : ""}
                         {s.imageCount} imgs
+                        {s.isAutoGrouped ? " · Auto" : ""}
+                        {s.groupingLocked ? " · Manual" : ""}
                       </span>
                     </div>
                   </button>
@@ -349,28 +498,60 @@ export default function App() {
         </aside>
 
         <main className="content">
-          {volumes.length > 1 && (
-            <div className="volume-tabs">
-              {volumes.map((v) => (
-                <button
-                  key={v.id}
-                  className={`tab ${selectedVolumeId === v.id ? "active" : ""}`}
-                  onClick={() => setSelectedVolumeId(v.id)}
-                >
-                  {v.folderName} ({v.fileCount})
-                </button>
-              ))}
+          {activeVolume && (
+            <div className="volume-toolbar">
+              <div className="volume-toolbar-left">
+                {volumes.length > 1 && (
+                  <div className="volume-tabs">
+                    {volumes.map((v) => (
+                      <button
+                        key={v.id}
+                        className={`tab ${selectedVolumeId === v.id ? "active" : ""}`}
+                        onClick={() => setSelectedVolumeId(v.id)}
+                      >
+                        {v.folderName} ({v.fileCount})
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {(() => {
+                  const tier = confidenceTier(activeVolume.sequenceConfidence);
+                  return (
+                    <span className={`conf-badge ${tier.cls}`}>
+                      Confianza secuencia: {tier.label} (
+                      {Math.round(activeVolume.sequenceConfidence * 100)}%)
+                    </span>
+                  );
+                })()}
+                {activeVolume.hasCustomOrder && (
+                  <span className="conf-badge conf-manual">Orden manual</span>
+                )}
+              </div>
+              <div className="volume-toolbar-right">
+                {activeVolume.hasCustomOrder && (
+                  <button className="btn btn-xs" onClick={handleResetOrder}>
+                    Restablecer orden natural
+                  </button>
+                )}
+                {volumes.length > 1 && (
+                  <button
+                    className="btn btn-xs"
+                    onClick={() => handleSplitVolume(activeVolume.id)}
+                  >
+                    Separar volumen
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
           {images.length === 0 ? (
             <div className="empty-state">
-              <h2>Listo para el smoke test de Fase 1</h2>
+              <h2>Listo para explorar y ordenar colecciones</h2>
               <p>
-                Pulsa <strong>+ Agregar carpeta</strong> para escanear una colección
-                de imágenes, extraer dimensiones ajustadas por EXIF, calcular{" "}
-                <code>content_fingerprint</code> y probar la carga directa vía{" "}
-                <code>img://</code> y <code>thumb://</code>.
+                Pulsa <strong>+ Agregar carpeta</strong> para escanear una colección,
+                detectar secuencias y agrupar carpetas automáticamente. Luego podrás
+                reordenar imágenes con <em>drag and drop</em>.
               </p>
               {appInfo && (
                 <div className="info-box">
@@ -390,10 +571,34 @@ export default function App() {
             </div>
           ) : (
             <div className="image-grid">
-              {images.map((img) => (
+              {images.map((img, idx) => (
                 <article
                   key={img.id}
-                  className="image-card"
+                  className={`image-card ${
+                    dragImageId === img.id ? "dragging" : ""
+                  } ${dragOverImageId === img.id ? "drag-over" : ""}`}
+                  draggable
+                  onDragStart={(e) => {
+                    setDragImageId(img.id);
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", String(img.id));
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    if (dragOverImageId !== img.id) setDragOverImageId(img.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverImageId === img.id) setDragOverImageId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    handleDropImage(img.id);
+                  }}
+                  onDragEnd={() => {
+                    setDragImageId(null);
+                    setDragOverImageId(null);
+                  }}
                   onClick={() => setPreviewImage(img)}
                 >
                   <div className="thumb-frame">
@@ -402,7 +607,9 @@ export default function App() {
                       alt={img.fileName}
                       loading="lazy"
                       decoding="async"
+                      draggable={false}
                     />
+                    <span className="order-badge">#{idx + 1}</span>
                     <span className={`status-pill status-${img.formatStatus}`}>
                       {img.formatStatus}
                     </span>
@@ -420,8 +627,10 @@ export default function App() {
                         ? ` · EXIF ${img.exifOrientation}`
                         : ""}
                     </div>
-                    <div className="card-fp" title={img.contentFingerprint}>
-                      fp: {img.contentFingerprint.slice(0, 12)}…
+                    <div className="card-fp" title={img.naturalSortKey}>
+                      {img.customOrder !== null
+                        ? `orden manual: ${img.customOrder + 1}`
+                        : `fp: ${img.contentFingerprint.slice(0, 12)}…`}
                     </div>
                   </div>
                 </article>

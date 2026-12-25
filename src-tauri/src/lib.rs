@@ -4,6 +4,7 @@ mod models;
 mod paths;
 mod protocol;
 mod scanner;
+mod sequence;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +60,54 @@ fn list_volumes(state: State<'_, AppState>, series_id: i64) -> Result<Vec<Volume
 #[tauri::command]
 fn list_images(state: State<'_, AppState>, volume_id: i64) -> Result<Vec<ImageDto>, String> {
     state.db.list_images(volume_id).map_err(Into::into)
+}
+
+#[tauri::command]
+fn reorder_images(
+    state: State<'_, AppState>,
+    volume_id: i64,
+    ordered_image_ids: Vec<i64>,
+) -> Result<(), String> {
+    state
+        .db
+        .reorder_images(volume_id, &ordered_image_ids)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+fn reset_volume_custom_order(
+    state: State<'_, AppState>,
+    volume_id: i64,
+) -> Result<(), String> {
+    state
+        .db
+        .reset_volume_custom_order(volume_id)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+fn merge_series(
+    state: State<'_, AppState>,
+    target_series_id: i64,
+    source_series_ids: Vec<i64>,
+) -> Result<(), String> {
+    state
+        .db
+        .merge_series(target_series_id, &source_series_ids)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+fn split_volume(state: State<'_, AppState>, volume_id: i64) -> Result<i64, String> {
+    state
+        .db
+        .split_volume_to_new_series(volume_id)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+fn regroup_library(state: State<'_, AppState>, library_id: i64) -> Result<usize, String> {
+    state.db.regroup_library(library_id).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -209,6 +258,11 @@ pub fn run() {
             list_series,
             list_volumes,
             list_images,
+            reorder_images,
+            reset_volume_custom_order,
+            merge_series,
+            split_volume,
+            regroup_library,
             get_scan_status,
             cancel_scan,
             start_scan

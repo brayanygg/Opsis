@@ -6,12 +6,13 @@ use std::time::UNIX_EPOCH;
 use rusqlite::{params, OptionalExtension};
 use walkdir::WalkDir;
 
-use crate::db::{now_ms, Database};
+use crate::db::{auto_group_library_series_tx, now_ms, Database};
 use crate::metadata::{inspect_image_file, is_supported_scan_extension, lowercase_extension};
 use crate::models::{ScanProgressPayload, VisorError};
 use crate::paths::{
     basic_normalized_key, compute_parent_context, display_name_from_normalized, normalize_path_str,
 };
+use crate::sequence::sort_and_score_names;
 
 struct DiscoveredFile {
     native_path: PathBuf,
@@ -319,26 +320,34 @@ where
         };
 
         for vid in volume_ids {
-            let image_ids: Vec<i64> = {
+            let rows: Vec<(i64, String)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT id FROM images
-                     WHERE volume_id = ?1
-                     ORDER BY natural_sort_key ASC, file_name ASC, id ASC",
+                    "SELECT id, file_name FROM images WHERE volume_id = ?1",
                 )?;
-                let rows = stmt.query_map(params![vid], |r| r.get(0))?;
-                rows.collect::<Result<Vec<_>, _>>()?
+                let iter = stmt.query_map(params![vid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                iter.collect::<Result<Vec<_>, _>>()?
             };
-            for (idx, iid) in image_ids.iter().enumerate() {
+            let names: Vec<String> = rows.iter().map(|(_, n)| n.clone()).collect();
+            let (sorted, confidence) = sort_and_score_names(&names);
+            for (sort_idx, (orig_idx, parsed)) in sorted.iter().enumerate() {
+                let image_id = rows[*orig_idx].0;
                 tx.execute(
-                    "UPDATE images SET sort_index = ?1 WHERE id = ?2",
-                    params![idx as i64, iid],
+                    "UPDATE images
+                     SET sort_index = ?1, natural_sort_key = ?2
+                     WHERE id = ?3",
+                    params![sort_idx as i64, parsed.natural_sort_key, image_id],
                 )?;
             }
             tx.execute(
-                "UPDATE volumes SET file_count = ?1 WHERE id = ?2",
-                params![image_ids.len() as i64, vid],
+                "UPDATE volumes
+                 SET file_count = ?1, sequence_confidence = ?2
+                 WHERE id = ?3",
+                params![rows.len() as i64, confidence, vid],
             )?;
         }
+
+        // Run conservative sequential folder auto-grouping (skips locked manual series).
+        auto_group_library_series_tx(&tx, library_id)?;
 
         tx.commit()?;
         Ok(removed_count)
@@ -385,6 +394,7 @@ fn ensure_series_and_volume(
             .query_row(
                 "SELECT id FROM series
                  WHERE library_id = ?1 AND parent_context = ?2 AND normalized_key = ?3
+                   AND grouping_locked = 0
                  LIMIT 1",
                 params![library_id, parent_context, normalized_key],
                 |r| r.get::<_, i64>(0),
@@ -396,8 +406,8 @@ fn ensure_series_and_volume(
             conn.execute(
                 "INSERT INTO series (
                     library_id, display_name, normalized_key, parent_context,
-                    is_auto_grouped, sort_order, created_at
-                ) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
+                    is_auto_grouped, grouping_locked, sort_order, created_at
+                ) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, ?5)",
                 params![
                     library_id,
                     folder_name,
@@ -491,5 +501,97 @@ mod tests {
 
         let vols_after = db.list_volumes(series[0].id).unwrap();
         assert_eq!(vols_after[0].effective_cover_image_id, Some(second_png_id));
+    }
+
+    #[test]
+    fn auto_groups_sequential_folders_and_isolates_nested_parent_context() {
+        let tmp = TempDir::new().unwrap();
+
+        // Top-level sequential pair
+        for folder in ["fotos playa 2", "fotos playa 1"] {
+            let p = tmp.path().join(folder);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("01.png"), tiny_png()).unwrap();
+            fs::write(p.join("02.png"), tiny_png()).unwrap();
+        }
+
+        // Nested folders with same leaf names under DIFFERENT parent contexts
+        let t1_c1 = tmp.path().join("Obra/Tomo 1/Cap 01");
+        let t1_c2 = tmp.path().join("Obra/Tomo 1/Cap 02");
+        let t2_c1 = tmp.path().join("Obra/Tomo 2/Cap 01");
+        for p in [&t1_c1, &t1_c2, &t2_c1] {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join("10.png"), tiny_png()).unwrap();
+            fs::write(p.join("2.png"), tiny_png()).unwrap();
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let cancel = AtomicBool::new(false);
+        scan_library(&db, tmp.path(), &cancel, false, |_| {}).unwrap();
+
+        let libs = db.list_libraries().unwrap();
+        let series = db.list_series(libs[0].id).unwrap();
+        // Expected 3 series:
+        // 1) "fotos playa" (2 vols, auto-grouped, parent "")
+        // 2) "Cap" (2 vols, auto-grouped, parent "obra/tomo 1")
+        // 3) "Cap 01" (1 vol, NOT grouped, parent "obra/tomo 2")
+        assert_eq!(series.len(), 3, "series: {:?}", series);
+
+        let playa = series
+            .iter()
+            .find(|s| s.display_name == "fotos playa")
+            .expect("fotos playa grouped series");
+        assert!(playa.is_auto_grouped);
+        assert_eq!(playa.volume_count, 2);
+        let playa_vols = db.list_volumes(playa.id).unwrap();
+        assert_eq!(playa_vols[0].folder_name, "fotos playa 1");
+        assert_eq!(playa_vols[1].folder_name, "fotos playa 2");
+
+        let tomo1 = series
+            .iter()
+            .find(|s| s.parent_context == "obra/tomo 1")
+            .expect("tomo 1 series");
+        assert!(tomo1.is_auto_grouped);
+        assert_eq!(tomo1.volume_count, 2);
+
+        let tomo2 = series
+            .iter()
+            .find(|s| s.parent_context == "obra/tomo 2")
+            .expect("tomo 2 series");
+        assert!(!tomo2.is_auto_grouped);
+        assert_eq!(tomo2.volume_count, 1);
+
+        // Verify natural sort inside nested volume (2.png before 10.png)
+        let t2_vols = db.list_volumes(tomo2.id).unwrap();
+        let t2_imgs = db.list_images(t2_vols[0].id).unwrap();
+        assert_eq!(t2_imgs[0].file_name, "2.png");
+        assert_eq!(t2_imgs[1].file_name, "10.png");
+        assert!(t2_vols[0].sequence_confidence >= 0.6);
+
+        // Manual split must stick across re-scan!
+        let new_sid = db.split_volume_to_new_series(playa_vols[1].id).unwrap();
+        scan_library(&db, tmp.path(), &cancel, false, |_| {}).unwrap();
+        let series_after = db.list_series(libs[0].id).unwrap();
+        assert!(series_after.iter().any(|s| s.id == new_sid && s.grouping_locked));
+        assert!(series_after.iter().any(|s| s.id == playa.id && s.volume_count == 1 && s.grouping_locked));
+
+        // Drag-and-drop reorder updates effective default cover automatically!
+        let img_ids: Vec<i64> = t2_imgs.iter().map(|i| i.id).collect();
+        let reversed = vec![img_ids[1], img_ids[0]];
+        db.reorder_images(t2_vols[0].id, &reversed).unwrap();
+        let t2_vols_after = db.list_volumes(tomo2.id).unwrap();
+        assert!(t2_vols_after[0].has_custom_order);
+        assert_eq!(t2_vols_after[0].effective_cover_image_id, Some(img_ids[1]));
+
+        // Reset restores natural order cover (2.png).
+        db.reset_volume_custom_order(t2_vols[0].id).unwrap();
+        let t2_vols_reset = db.list_volumes(tomo2.id).unwrap();
+        assert!(!t2_vols_reset[0].has_custom_order);
+        assert_eq!(t2_vols_reset[0].effective_cover_image_id, Some(img_ids[0]));
+
+        // Manual merge locks target series and combines volumes.
+        db.merge_series(playa.id, &[new_sid]).unwrap();
+        let playa_vols_merged = db.list_volumes(playa.id).unwrap();
+        assert_eq!(playa_vols_merged.len(), 2);
     }
 }
