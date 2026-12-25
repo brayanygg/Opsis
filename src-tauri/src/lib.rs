@@ -5,6 +5,7 @@ mod paths;
 mod protocol;
 mod scanner;
 mod sequence;
+mod thumbnails;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,11 +18,16 @@ use crate::models::{
     AppInfoDto, ImageDto, LibraryDto, ScanProgressPayload, ScanStatusDto, SeriesDto, VolumeDto,
 };
 use crate::paths::to_native_path;
+use crate::thumbnails::{
+    clear_cache, compute_cache_stats, prune_lru_cache, CacheStatsDto, ThumbnailQueue,
+    DEFAULT_CACHE_MAX_BYTES,
+};
 
 pub struct AppState {
     pub db: Database,
     pub db_path: PathBuf,
     pub thumb_cache_dir: PathBuf,
+    pub thumb_queue: ThumbnailQueue,
     pub is_scanning: Arc<AtomicBool>,
     pub cancel_scan: Arc<AtomicBool>,
     pub last_progress: Arc<Mutex<Option<ScanProgressPayload>>>,
@@ -108,6 +114,52 @@ fn split_volume(state: State<'_, AppState>, volume_id: i64) -> Result<i64, Strin
 #[tauri::command]
 fn regroup_library(state: State<'_, AppState>, library_id: i64) -> Result<usize, String> {
     state.db.regroup_library(library_id).map_err(Into::into)
+}
+
+#[tauri::command]
+fn set_volume_cover(
+    state: State<'_, AppState>,
+    volume_id: i64,
+    image_id: Option<i64>,
+) -> Result<(), String> {
+    state
+        .db
+        .set_volume_cover(volume_id, image_id)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+fn set_series_cover(
+    state: State<'_, AppState>,
+    series_id: i64,
+    image_id: Option<i64>,
+) -> Result<(), String> {
+    state
+        .db
+        .set_series_cover(series_id, image_id)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+fn prefetch_thumbnails(state: State<'_, AppState>, image_ids: Vec<i64>) -> Result<(), String> {
+    let jobs = state.db.get_thumb_jobs_for_ids(&image_ids)?;
+    state.thumb_queue.enqueue_priority(jobs);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_cache_stats(state: State<'_, AppState>) -> CacheStatsDto {
+    compute_cache_stats(&state.thumb_cache_dir, DEFAULT_CACHE_MAX_BYTES)
+}
+
+#[tauri::command]
+fn prune_thumb_cache(state: State<'_, AppState>) -> (usize, u64) {
+    prune_lru_cache(&state.thumb_cache_dir, DEFAULT_CACHE_MAX_BYTES)
+}
+
+#[tauri::command]
+fn clear_thumb_cache(state: State<'_, AppState>) -> usize {
+    clear_cache(&state.thumb_cache_dir)
 }
 
 #[tauri::command]
@@ -239,11 +291,14 @@ pub fn run() {
             std::fs::create_dir_all(&thumb_cache_dir)?;
 
             let db = Database::open(&db_path)?;
+            let thumb_queue =
+                ThumbnailQueue::new(thumb_cache_dir.clone(), DEFAULT_CACHE_MAX_BYTES);
 
             app.manage(AppState {
                 db,
                 db_path,
                 thumb_cache_dir,
+                thumb_queue,
                 is_scanning: Arc::new(AtomicBool::new(false)),
                 cancel_scan: Arc::new(AtomicBool::new(false)),
                 last_progress: Arc::new(Mutex::new(None)),
@@ -263,6 +318,12 @@ pub fn run() {
             merge_series,
             split_volume,
             regroup_library,
+            set_volume_cover,
+            set_series_cover,
+            prefetch_thumbnails,
+            get_cache_stats,
+            prune_thumb_cache,
+            clear_thumb_cache,
             get_scan_status,
             cancel_scan,
             start_scan

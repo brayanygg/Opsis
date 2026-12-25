@@ -3,18 +3,24 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { buildMediaUrl, formatBytes } from "./media";
+import { CascadeView } from "./components/CascadeView";
+import { DetailView } from "./components/DetailView";
+import { ThumbnailsView } from "./components/ThumbnailsView";
 import type {
   AppInfoDto,
+  CacheStatsDto,
   ImageDto,
   LibraryDto,
   ScanProgressPayload,
   ScanStatusDto,
   SeriesDto,
+  ViewMode,
   VolumeDto,
 } from "./types";
 
 export default function App() {
   const [appInfo, setAppInfo] = useState<AppInfoDto | null>(null);
+  const [cacheStats, setCacheStats] = useState<CacheStatsDto | null>(null);
   const [libraries, setLibraries] = useState<LibraryDto[]>([]);
   const [selectedLibraryId, setSelectedLibraryId] = useState<number | null>(null);
   const [seriesList, setSeriesList] = useState<SeriesDto[]>([]);
@@ -22,18 +28,36 @@ export default function App() {
   const [volumes, setVolumes] = useState<VolumeDto[]>([]);
   const [selectedVolumeId, setSelectedVolumeId] = useState<number | null>(null);
   const [images, setImages] = useState<ImageDto[]>([]);
-  const [previewImage, setPreviewImage] = useState<ImageDto | null>(null);
-  const [followSymlinks, setFollowSymlinks] = useState(false);
 
+  const [viewMode, setViewMode] = useState<ViewMode>("thumbnails");
+  const [detailIndex, setDetailIndex] = useState(0);
+  const [followSymlinks, setFollowSymlinks] = useState(false);
   const [mergeSelection, setMergeSelection] = useState<number[]>([]);
-  const [dragImageId, setDragImageId] = useState<number | null>(null);
-  const [dragOverImageId, setDragOverImageId] = useState<number | null>(null);
 
   const [isScanning, setIsScanning] = useState(false);
   const [progress, setProgress] = useState<ScanProgressPayload | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const platform = appInfo?.platform;
+
+  const refreshCacheStats = useCallback(async () => {
+    try {
+      const stats = await invoke<CacheStatsDto>("get_cache_stats");
+      setCacheStats(stats);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  const refreshLibraries = useCallback(async (preferredId?: number | null) => {
+    const libs = await invoke<LibraryDto[]>("list_libraries");
+    setLibraries(libs);
+    setSelectedLibraryId((prev) => {
+      const target = preferredId ?? prev;
+      if (target && libs.some((l) => l.id === target)) return target;
+      return libs.length > 0 ? libs[0].id : null;
+    });
+  }, []);
 
   const refreshSeries = useCallback(async (libId: number) => {
     const list = await invoke<SeriesDto[]>("list_series", { libraryId: libId });
@@ -64,16 +88,6 @@ export default function App() {
     setImages(list);
   }, []);
 
-  const refreshLibraries = useCallback(async (preferredId?: number | null) => {
-    const libs = await invoke<LibraryDto[]>("list_libraries");
-    setLibraries(libs);
-    setSelectedLibraryId((prev) => {
-      const target = preferredId ?? prev;
-      if (target && libs.some((l) => l.id === target)) return target;
-      return libs.length > 0 ? libs[0].id : null;
-    });
-  }, []);
-
   useEffect(() => {
     invoke<AppInfoDto>("get_app_info")
       .then(setAppInfo)
@@ -87,7 +101,8 @@ export default function App() {
       .catch(() => {});
 
     refreshLibraries().catch((e) => setErrorMsg(String(e)));
-  }, [refreshLibraries]);
+    refreshCacheStats();
+  }, [refreshLibraries, refreshCacheStats]);
 
   useEffect(() => {
     const unlistenPromise = listen<ScanProgressPayload>(
@@ -103,6 +118,7 @@ export default function App() {
           setIsScanning(false);
           if (payload.phase === "completed") {
             refreshLibraries(payload.libraryId).catch(() => {});
+            refreshCacheStats();
           }
           if (payload.phase === "error" && payload.message) {
             setErrorMsg(payload.message);
@@ -115,7 +131,22 @@ export default function App() {
     return () => {
       unlistenPromise.then((unlisten) => unlisten());
     };
-  }, [refreshLibraries]);
+  }, [refreshLibraries, refreshCacheStats]);
+
+  // Global view-mode keyboard shortcuts: 1 (Miniaturas), 2 (Cascada), 3 (Detallada).
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+        return;
+      }
+      if (images.length === 0) return;
+      if (e.key === "1") setViewMode("thumbnails");
+      else if (e.key === "2") setViewMode("cascade");
+      else if (e.key === "3") setViewMode("detail");
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [images.length]);
 
   useEffect(() => {
     if (selectedLibraryId === null) {
@@ -142,8 +173,9 @@ export default function App() {
       setImages([]);
       return;
     }
+    setDetailIndex(0);
     refreshImages(selectedVolumeId).catch((e) => setErrorMsg(String(e)));
-  }, [selectedVolumeId, volumes, refreshImages]);
+  }, [selectedVolumeId, refreshImages]);
 
   const handleAddFolder = async () => {
     setErrorMsg(null);
@@ -242,13 +274,8 @@ export default function App() {
     }
   };
 
-  const handleDropImage = async (targetImageId: number) => {
-    const sourceId = dragImageId;
-    setDragImageId(null);
-    setDragOverImageId(null);
+  const handleReorderDrop = async (sourceId: number, targetId: number) => {
     if (
-      sourceId === null ||
-      sourceId === targetImageId ||
       selectedVolumeId === null ||
       selectedSeriesId === null ||
       selectedLibraryId === null
@@ -258,7 +285,7 @@ export default function App() {
 
     const current = [...images];
     const fromIdx = current.findIndex((i) => i.id === sourceId);
-    const toIdx = current.findIndex((i) => i.id === targetImageId);
+    const toIdx = current.findIndex((i) => i.id === targetId);
     if (fromIdx === -1 || toIdx === -1) return;
 
     const [moved] = current.splice(fromIdx, 1);
@@ -296,7 +323,44 @@ export default function App() {
     }
   };
 
+  const handleSetVolumeCover = async (imageId: number | null) => {
+    if (selectedVolumeId === null || selectedSeriesId === null) return;
+    try {
+      await invoke("set_volume_cover", {
+        volumeId: selectedVolumeId,
+        imageId,
+      });
+      await refreshVolumes(selectedSeriesId);
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleSetSeriesCover = async (imageId: number | null) => {
+    if (selectedSeriesId === null || selectedLibraryId === null) return;
+    try {
+      await invoke("set_series_cover", {
+        seriesId: selectedSeriesId,
+        imageId,
+      });
+      await refreshSeries(selectedLibraryId);
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleClearCache = async () => {
+    try {
+      await invoke("clear_thumb_cache");
+      await refreshCacheStats();
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const activeSeries = seriesList.find((s) => s.id === selectedSeriesId) ?? null;
   const activeVolume = volumes.find((v) => v.id === selectedVolumeId) ?? null;
+
   const confidenceTier = (score: number) => {
     if (score >= 0.8) return { label: "Alta", cls: "conf-high" };
     if (score >= 0.5) return { label: "Media", cls: "conf-medium" };
@@ -317,22 +381,50 @@ export default function App() {
         <div className="brand">
           <span className="brand-dot" />
           <strong>Visor</strong>
-          <span className="badge">Fase 2 · Secuencias y Agrupación</span>
+          <span className="badge">Fase 3 · Vistas y Miniaturas</span>
+        </div>
+
+        <div className="view-switcher" role="tablist" aria-label="Modos de vista">
+          <button
+            className={`switch-btn ${viewMode === "thumbnails" ? "active" : ""}`}
+            onClick={() => setViewMode("thumbnails")}
+            title="Modo Miniaturas (tecla 1)"
+          >
+            Miniaturas
+          </button>
+          <button
+            className={`switch-btn ${viewMode === "cascade" ? "active" : ""}`}
+            onClick={() => setViewMode("cascade")}
+            title="Modo Cascada (tecla 2)"
+          >
+            Cascada
+          </button>
+          <button
+            className={`switch-btn ${viewMode === "detail" ? "active" : ""}`}
+            onClick={() => setViewMode("detail")}
+            disabled={images.length === 0}
+            title="Modo Detallada (tecla 3)"
+          >
+            Detallada
+          </button>
         </div>
 
         <div className="topbar-actions">
-          <label className="checkbox-label" title="Desactivado por defecto por seguridad">
+          <label
+            className="checkbox-label"
+            title="Desactivado por defecto por seguridad"
+          >
             <input
               type="checkbox"
               checked={followSymlinks}
               onChange={(e) => setFollowSymlinks(e.target.checked)}
               disabled={isScanning}
             />
-            Seguir symlinks
+            Symlinks
           </label>
           {isScanning ? (
             <button className="btn btn-danger" onClick={handleCancelScan}>
-              Cancelar escaneo
+              Cancelar
             </button>
           ) : (
             <button className="btn btn-primary" onClick={handleAddFolder}>
@@ -351,34 +443,22 @@ export default function App() {
         </div>
       )}
 
-      {progress && (
+      {progress && isScanning && (
         <div className={`banner banner-progress phase-${progress.phase}`}>
           <div className="progress-header">
             <strong>
               {progress.phase === "discovering" && "Explorando carpetas..."}
               {progress.phase === "indexing" && `Indexando (${pct}%)`}
               {progress.phase === "pruning" && "Actualizando índices..."}
-              {progress.phase === "completed" && "Escaneo completado"}
-              {progress.phase === "cancelled" && "Escaneo cancelado"}
-              {progress.phase === "error" && "Error en escaneo"}
             </strong>
             <span className="progress-stats">
               {progress.scannedFiles}/{progress.totalDiscovered} · Nuevas:{" "}
-              {progress.indexedFiles} · Sin cambios: {progress.skippedUnchanged} ·
-              No soportadas/corruptas: {progress.unsupportedOrCorrupt} · Eliminadas:{" "}
-              {progress.removedFiles}
+              {progress.indexedFiles} · Sin cambios: {progress.skippedUnchanged}
             </span>
           </div>
-          {(progress.phase === "discovering" ||
-            progress.phase === "indexing" ||
-            progress.phase === "pruning") && (
-            <div className="progress-bar">
-              <div className="progress-fill" style={{ width: `${pct}%` }} />
-            </div>
-          )}
-          {progress.message && (
-            <div className="progress-sub">{progress.message}</div>
-          )}
+          <div className="progress-bar">
+            <div className="progress-fill" style={{ width: `${pct}%` }} />
+          </div>
         </div>
       )}
 
@@ -428,7 +508,7 @@ export default function App() {
             )}
           </section>
 
-          <section>
+          <section className="sidebar-series-section">
             <div className="section-head">
               <h3>Carpetas / Series ({seriesList.length})</h3>
               {selectedLibraryId !== null && seriesList.length > 1 && (
@@ -444,7 +524,10 @@ export default function App() {
             {mergeSelection.length >= 2 && (
               <div className="merge-bar">
                 <span>{mergeSelection.length} seleccionadas</span>
-                <button className="btn btn-primary btn-xs" onClick={handleMergeSelected}>
+                <button
+                  className="btn btn-primary btn-xs"
+                  onClick={handleMergeSelected}
+                >
                   Fusionar series
                 </button>
               </div>
@@ -478,10 +561,14 @@ export default function App() {
                         )}
                         alt=""
                         loading="lazy"
+                        decoding="async"
                       />
                     )}
                     <div className="nav-text">
-                      <span className="nav-title">{s.displayName}</span>
+                      <span className="nav-title">
+                        {s.coverImageId !== null ? "★ " : ""}
+                        {s.displayName}
+                      </span>
                       <span className="nav-meta">
                         {s.parentContext ? `${s.parentContext} · ` : ""}
                         {s.volumeCount > 1 ? `${s.volumeCount} vols · ` : ""}
@@ -495,10 +582,27 @@ export default function App() {
               ))}
             </ul>
           </section>
+
+          {cacheStats && (
+            <div className="sidebar-footer">
+              <div className="cache-info">
+                <span>
+                  Caché: {cacheStats.fileCount} ({formatBytes(cacheStats.totalBytes)})
+                </span>
+                <button
+                  className="btn-tiny"
+                  onClick={handleClearCache}
+                  title="Limpiar caché de miniaturas en disco"
+                >
+                  Limpiar
+                </button>
+              </div>
+            </div>
+          )}
         </aside>
 
         <main className="content">
-          {activeVolume && (
+          {activeVolume && viewMode !== "detail" && (
             <div className="volume-toolbar">
               <div className="volume-toolbar-left">
                 {volumes.length > 1 && (
@@ -509,6 +613,7 @@ export default function App() {
                         className={`tab ${selectedVolumeId === v.id ? "active" : ""}`}
                         onClick={() => setSelectedVolumeId(v.id)}
                       >
+                        {v.coverImageId !== null ? "★ " : ""}
                         {v.folderName} ({v.fileCount})
                       </button>
                     ))}
@@ -518,7 +623,7 @@ export default function App() {
                   const tier = confidenceTier(activeVolume.sequenceConfidence);
                   return (
                     <span className={`conf-badge ${tier.cls}`}>
-                      Confianza secuencia: {tier.label} (
+                      Secuencia: {tier.label} (
                       {Math.round(activeVolume.sequenceConfidence * 100)}%)
                     </span>
                   );
@@ -528,6 +633,22 @@ export default function App() {
                 )}
               </div>
               <div className="volume-toolbar-right">
+                {activeVolume.coverImageId !== null && (
+                  <button
+                    className="btn btn-xs"
+                    onClick={() => handleSetVolumeCover(null)}
+                  >
+                    Portada carpeta auto
+                  </button>
+                )}
+                {activeSeries?.coverImageId !== null && (
+                  <button
+                    className="btn btn-xs"
+                    onClick={() => handleSetSeriesCover(null)}
+                  >
+                    Portada serie auto
+                  </button>
+                )}
                 {activeVolume.hasCustomOrder && (
                   <button className="btn btn-xs" onClick={handleResetOrder}>
                     Restablecer orden natural
@@ -547,11 +668,11 @@ export default function App() {
 
           {images.length === 0 ? (
             <div className="empty-state">
-              <h2>Listo para explorar y ordenar colecciones</h2>
+              <h2>Listo para explorar colecciones</h2>
               <p>
-                Pulsa <strong>+ Agregar carpeta</strong> para escanear una colección,
-                detectar secuencias y agrupar carpetas automáticamente. Luego podrás
-                reordenar imágenes con <em>drag and drop</em>.
+                Pulsa <strong>+ Agregar carpeta</strong> para escanear una colección y
+                navegar en modo <strong>Miniaturas</strong>, <strong>Cascada</strong>{" "}
+                o <strong>Detallada</strong>.
               </p>
               {appInfo && (
                 <div className="info-box">
@@ -569,107 +690,44 @@ export default function App() {
                 </div>
               )}
             </div>
+          ) : viewMode === "thumbnails" ? (
+            <ThumbnailsView
+              images={images}
+              platform={platform}
+              volumeCoverImageId={activeVolume?.coverImageId ?? null}
+              seriesCoverImageId={activeSeries?.coverImageId ?? null}
+              onOpenDetail={(idx) => {
+                setDetailIndex(idx);
+                setViewMode("detail");
+              }}
+              onReorderDrop={handleReorderDrop}
+              onSetVolumeCover={handleSetVolumeCover}
+              onSetSeriesCover={handleSetSeriesCover}
+            />
+          ) : viewMode === "cascade" ? (
+            <CascadeView
+              images={images}
+              platform={platform}
+              onOpenDetail={(idx) => {
+                setDetailIndex(idx);
+                setViewMode("detail");
+              }}
+            />
           ) : (
-            <div className="image-grid">
-              {images.map((img, idx) => (
-                <article
-                  key={img.id}
-                  className={`image-card ${
-                    dragImageId === img.id ? "dragging" : ""
-                  } ${dragOverImageId === img.id ? "drag-over" : ""}`}
-                  draggable
-                  onDragStart={(e) => {
-                    setDragImageId(img.id);
-                    e.dataTransfer.effectAllowed = "move";
-                    e.dataTransfer.setData("text/plain", String(img.id));
-                  }}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = "move";
-                    if (dragOverImageId !== img.id) setDragOverImageId(img.id);
-                  }}
-                  onDragLeave={() => {
-                    if (dragOverImageId === img.id) setDragOverImageId(null);
-                  }}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    handleDropImage(img.id);
-                  }}
-                  onDragEnd={() => {
-                    setDragImageId(null);
-                    setDragOverImageId(null);
-                  }}
-                  onClick={() => setPreviewImage(img)}
-                >
-                  <div className="thumb-frame">
-                    <img
-                      src={buildMediaUrl("thumb", img.id, platform)}
-                      alt={img.fileName}
-                      loading="lazy"
-                      decoding="async"
-                      draggable={false}
-                    />
-                    <span className="order-badge">#{idx + 1}</span>
-                    <span className={`status-pill status-${img.formatStatus}`}>
-                      {img.formatStatus}
-                    </span>
-                  </div>
-                  <div className="card-body">
-                    <div className="card-title" title={img.fileName}>
-                      {img.fileName}
-                    </div>
-                    <div className="card-meta">
-                      {img.width && img.height
-                        ? `${img.width}×${img.height}`
-                        : "—"}{" "}
-                      · {formatBytes(img.sizeBytes)}
-                      {img.exifOrientation !== 1
-                        ? ` · EXIF ${img.exifOrientation}`
-                        : ""}
-                    </div>
-                    <div className="card-fp" title={img.naturalSortKey}>
-                      {img.customOrder !== null
-                        ? `orden manual: ${img.customOrder + 1}`
-                        : `fp: ${img.contentFingerprint.slice(0, 12)}…`}
-                    </div>
-                  </div>
-                </article>
-              ))}
-            </div>
+            <DetailView
+              images={images}
+              currentIndex={detailIndex}
+              platform={platform}
+              volumeCoverImageId={activeVolume?.coverImageId ?? null}
+              seriesCoverImageId={activeSeries?.coverImageId ?? null}
+              onChangeIndex={setDetailIndex}
+              onBackToGrid={() => setViewMode("thumbnails")}
+              onSetVolumeCover={handleSetVolumeCover}
+              onSetSeriesCover={handleSetSeriesCover}
+            />
           )}
         </main>
       </div>
-
-      {previewImage && (
-        <div className="modal-backdrop" onClick={() => setPreviewImage(null)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div>
-                <strong>{previewImage.fileName}</strong>
-                <span className="modal-sub">
-                  {" "}
-                  · cargado vía <code>img://</code> ·{" "}
-                  {previewImage.width && previewImage.height
-                    ? `${previewImage.width}×${previewImage.height}`
-                    : "sin dimensiones"}
-                </span>
-              </div>
-              <button
-                className="btn"
-                onClick={() => setPreviewImage(null)}
-              >
-                Cerrar
-              </button>
-            </div>
-            <div className="modal-image-wrap">
-              <img
-                src={buildMediaUrl("img", previewImage.id, platform)}
-                alt={previewImage.fileName}
-              />
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

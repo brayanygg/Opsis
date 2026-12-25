@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{ImageDto, LibraryDto, SeriesDto, VisorError, VolumeDto};
 use crate::sequence::{fold_ascii_lower, parse_folder_sequence};
+use crate::thumbnails::ThumbJob;
 
 #[derive(Clone)]
 pub struct Database {
@@ -367,22 +368,119 @@ impl Database {
         })
     }
 
-    /// Look up the file path, extension, thumb cache key and format status for an image ID.
+    /// Look up the file path, extension, thumb cache key, format status and EXIF orientation for an image ID.
     /// Used by the `img://` and `thumb://` custom URI schemes so the WebView never supplies arbitrary paths.
     pub fn get_image_media_ref(
         &self,
         image_id: i64,
-    ) -> Result<Option<(String, String, String, String)>, VisorError> {
+    ) -> Result<Option<(String, String, String, String, i64)>, VisorError> {
         self.with_conn(|conn| {
             let row = conn
                 .query_row(
-                    "SELECT file_path, extension, thumb_cache_key, format_status
+                    "SELECT file_path, extension, thumb_cache_key, format_status, exif_orientation
                      FROM images WHERE id = ?1",
                     params![image_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
             Ok(row)
+        })
+    }
+
+    pub fn get_thumb_jobs_for_ids(&self, image_ids: &[i64]) -> Result<Vec<ThumbJob>, VisorError> {
+        if image_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut jobs = Vec::with_capacity(image_ids.len());
+            let mut stmt = conn.prepare(
+                "SELECT file_path, extension, thumb_cache_key, exif_orientation, format_status
+                 FROM images WHERE id = ?1",
+            )?;
+            for &id in image_ids {
+                if let Some((fp, ext, key, ori, status)) = stmt
+                    .query_row(params![id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })
+                    .optional()?
+                {
+                    if status == "ok" {
+                        jobs.push(ThumbJob {
+                            file_path_norm: fp,
+                            extension: ext,
+                            cache_key: key,
+                            exif_orientation: ori,
+                        });
+                    }
+                }
+            }
+            Ok(jobs)
+        })
+    }
+
+    /// Sets or resets (`None` = automatic first image) the manual cover image of a volume.
+    pub fn set_volume_cover(
+        &self,
+        volume_id: i64,
+        image_id: Option<i64>,
+    ) -> Result<(), VisorError> {
+        self.with_conn(|conn| {
+            if let Some(iid) = image_id {
+                let belongs: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM images WHERE id = ?1 AND volume_id = ?2",
+                        params![iid, volume_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if belongs.is_none() {
+                    return Err(VisorError::InvalidPath(
+                        "La imagen seleccionada no pertenece a esta carpeta".into(),
+                    ));
+                }
+            }
+            conn.execute(
+                "UPDATE volumes SET cover_image_id = ?1 WHERE id = ?2",
+                params![image_id, volume_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Sets or resets (`None` = automatic first image of first volume) the manual cover image of a series.
+    pub fn set_series_cover(
+        &self,
+        series_id: i64,
+        image_id: Option<i64>,
+    ) -> Result<(), VisorError> {
+        self.with_conn(|conn| {
+            if let Some(iid) = image_id {
+                let belongs: Option<i64> = conn
+                    .query_row(
+                        "SELECT i.id FROM images i
+                         JOIN volumes v ON v.id = i.volume_id
+                         WHERE i.id = ?1 AND v.series_id = ?2",
+                        params![iid, series_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if belongs.is_none() {
+                    return Err(VisorError::InvalidPath(
+                        "La imagen seleccionada no pertenece a esta serie".into(),
+                    ));
+                }
+            }
+            conn.execute(
+                "UPDATE series SET cover_image_id = ?1 WHERE id = ?2",
+                params![image_id, series_id],
+            )?;
+            Ok(())
         })
     }
 
@@ -773,19 +871,26 @@ mod tests {
         let vols = db.list_volumes(series_id).unwrap();
         assert_eq!(vols[0].effective_cover_image_id, Some(img1));
 
-        // Manual override selects img2.
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE volumes SET cover_image_id = ?1 WHERE id = ?2",
-                params![img2, vol_id],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+        // Manual override via validated API selects img2, and rejects invalid IDs.
+        db.set_volume_cover(vol_id, Some(img2)).unwrap();
+        db.set_series_cover(series_id, Some(img2)).unwrap();
+        assert!(db.set_volume_cover(vol_id, Some(999_999)).is_err());
+        assert!(db.set_series_cover(series_id, Some(999_999)).is_err());
         let vols = db.list_volumes(series_id).unwrap();
         assert_eq!(vols[0].effective_cover_image_id, Some(img2));
+        let series = db.list_series(lib_id).unwrap();
+        assert_eq!(series[0].effective_cover_image_id, Some(img2));
 
-        // Deleting img2 resets cover seamlessly back to img1.
+        // Resetting back to None restores default first image (img1).
+        db.set_volume_cover(vol_id, None).unwrap();
+        db.set_series_cover(series_id, None).unwrap();
+        let vols = db.list_volumes(series_id).unwrap();
+        assert_eq!(vols[0].effective_cover_image_id, Some(img1));
+        let series = db.list_series(lib_id).unwrap();
+        assert_eq!(series[0].effective_cover_image_id, Some(img1));
+
+        // Manual override again then deleting img2 resets cover seamlessly back to img1.
+        db.set_volume_cover(vol_id, Some(img2)).unwrap();
         db.with_conn(|conn| {
             conn.execute("DELETE FROM images WHERE id = ?1", params![img2])?;
             // Simulate app clearing dangling cover_image_id (or ON DELETE SET NULL once FK defined)

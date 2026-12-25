@@ -87,3 +87,12 @@ export interface AppInfoDto {
   platform: string;
   version: string;
 }
+
+export interface CacheStatsDto {
+  fileCount: number;
+  totalBytes: number;
+  maxBytes: number;
+  cacheDir: string;
+}
+
+export type ViewMode = "thumbnails" | "cascade" | "detail";

@@ -5,6 +5,7 @@ use tauri::http::{header, Request, Response, StatusCode};
 use crate::db::Database;
 use crate::metadata::mime_type_for_extension;
 use crate::paths::to_native_path;
+use crate::thumbnails::{get_or_generate_thumbnail, ThumbJob, THUMB_MAX_WIDTH};
 
 /// Handles custom URI scheme requests for `img://localhost/{image_id}` and
 /// `thumb://localhost/{image_id}`.
@@ -29,22 +30,28 @@ pub fn handle_media_request(
         Err(err) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
     };
 
-    let (file_path_norm, ext, thumb_cache_key, format_status) = media_ref;
-
-    // For `thumb://`, prefer cached thumbnail if Phase 3 has generated it.
-    if is_thumb && !thumb_cache_key.is_empty() {
-        let cached_thumb = thumb_cache_dir.join(format!("{}.jpg", thumb_cache_key));
-        if cached_thumb.is_file() {
-            if let Ok(bytes) = std::fs::read(&cached_thumb) {
-                return binary_response(StatusCode::OK, "image/jpeg", bytes);
-            }
-        }
-    }
+    let (file_path_norm, ext, thumb_cache_key, format_status, exif_orientation) = media_ref;
 
     // Graceful SVG fallback for unsupported/corrupt files.
     if format_status != "ok" {
         let svg = build_fallback_svg(&ext, &format_status);
         return binary_response(StatusCode::OK, "image/svg+xml", svg.into_bytes());
+    }
+
+    // For `thumb://`, serve cached JPEG thumbnail or generate it on-demand (with EXIF rotation).
+    if is_thumb && !thumb_cache_key.is_empty() {
+        let job = ThumbJob {
+            file_path_norm: file_path_norm.clone(),
+            extension: ext.clone(),
+            cache_key: thumb_cache_key,
+            exif_orientation,
+        };
+        match get_or_generate_thumbnail(thumb_cache_dir, &job, THUMB_MAX_WIDTH) {
+            Ok(bytes) => return binary_response(StatusCode::OK, "image/jpeg", bytes),
+            Err(_) => {
+                // Fall back to serving original bytes if thumbnail encoder couldn't handle it.
+            }
+        }
     }
 
     let native_path = to_native_path(&file_path_norm);
