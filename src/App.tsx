@@ -5,9 +5,11 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { buildMediaUrl, formatBytes } from "./media";
 import { CascadeView } from "./components/CascadeView";
 import { DetailView } from "./components/DetailView";
+import { FileOpsModal } from "./components/FileOpsModal";
 import { ThumbnailsView } from "./components/ThumbnailsView";
 import type {
   AppInfoDto,
+  BatchSummaryDto,
   CacheStatsDto,
   ImageDto,
   LibraryDto,
@@ -33,6 +35,8 @@ export default function App() {
   const [detailIndex, setDetailIndex] = useState(0);
   const [followSymlinks, setFollowSymlinks] = useState(false);
   const [mergeSelection, setMergeSelection] = useState<number[]>([]);
+  const [showFileOps, setShowFileOps] = useState(false);
+  const [recentBatches, setRecentBatches] = useState<BatchSummaryDto[]>([]);
 
   const [isScanning, setIsScanning] = useState(false);
   const [progress, setProgress] = useState<ScanProgressPayload | null>(null);
@@ -44,6 +48,17 @@ export default function App() {
     try {
       const stats = await invoke<CacheStatsDto>("get_cache_stats");
       setCacheStats(stats);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  const refreshBatches = useCallback(async () => {
+    try {
+      const list = await invoke<BatchSummaryDto[]>("list_file_batches", {
+        limit: 8,
+      });
+      setRecentBatches(list);
     } catch {
       // non-fatal
     }
@@ -102,7 +117,8 @@ export default function App() {
 
     refreshLibraries().catch((e) => setErrorMsg(String(e)));
     refreshCacheStats();
-  }, [refreshLibraries, refreshCacheStats]);
+    refreshBatches();
+  }, [refreshLibraries, refreshCacheStats, refreshBatches]);
 
   useEffect(() => {
     const unlistenPromise = listen<ScanProgressPayload>(
@@ -358,6 +374,26 @@ export default function App() {
     }
   };
 
+  const handleAfterFileOps = async () => {
+    await refreshBatches();
+    if (selectedLibraryId !== null) await refreshLibraries(selectedLibraryId);
+    if (selectedSeriesId !== null) await refreshVolumes(selectedSeriesId);
+    if (selectedVolumeId !== null) await refreshImages(selectedVolumeId);
+  };
+
+  const handleRevertBatch = async (batchId: string) => {
+    setErrorMsg(null);
+    try {
+      await invoke("revert_file_batch", { batchId });
+      await handleAfterFileOps();
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const interruptedBatch =
+    recentBatches.find((b) => b.status === "in_progress") ?? null;
+
   const activeSeries = seriesList.find((s) => s.id === selectedSeriesId) ?? null;
   const activeVolume = volumes.find((v) => v.id === selectedVolumeId) ?? null;
 
@@ -381,7 +417,7 @@ export default function App() {
         <div className="brand">
           <span className="brand-dot" />
           <strong>Visor</strong>
-          <span className="badge">Fase 3 · Vistas y Miniaturas</span>
+          <span className="badge">Fase 4 · Operaciones Seguras</span>
         </div>
 
         <div className="view-switcher" role="tablist" aria-label="Modos de vista">
@@ -439,6 +475,21 @@ export default function App() {
           <span>{errorMsg}</span>
           <button className="btn-link" onClick={() => setErrorMsg(null)}>
             Cerrar
+          </button>
+        </div>
+      )}
+
+      {interruptedBatch && (
+        <div className="banner banner-error">
+          <span>
+            Se detectó un lote interrumpido (<code>{interruptedBatch.batchId}</code>
+            ). Puedes revertirlo para restaurar tus archivos.
+          </span>
+          <button
+            className="btn btn-xs"
+            onClick={() => handleRevertBatch(interruptedBatch.batchId)}
+          >
+            Revertir lote
           </button>
         </div>
       )}
@@ -662,6 +713,12 @@ export default function App() {
                     Separar volumen
                   </button>
                 )}
+                <button
+                  className="btn btn-xs btn-primary"
+                  onClick={() => setShowFileOps(true)}
+                >
+                  Renombrar / Mover…
+                </button>
               </div>
             </div>
           )}
@@ -728,6 +785,18 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {showFileOps && activeVolume && (
+        <FileOpsModal
+          volumeId={activeVolume.id}
+          volumeName={activeVolume.folderName}
+          imageCount={images.length}
+          recentBatches={recentBatches}
+          onClose={() => setShowFileOps(false)}
+          onCompleted={handleAfterFileOps}
+          onRevertBatch={handleRevertBatch}
+        />
+      )}
     </div>
   );
 }

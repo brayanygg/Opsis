@@ -96,3 +96,64 @@ export interface CacheStatsDto {
 }
 
 export type ViewMode = "thumbnails" | "cascade" | "detail";
+
+export interface FileOpPlanRequest {
+  volumeId: number;
+  mode: "rename" | "move";
+  targetFolder?: string | null;
+  prefix?: string;
+  startIndex?: number;
+  zeroPad?: number;
+  renameOnMove?: boolean;
+}
+
+export interface PlannedOpDto {
+  imageId: number;
+  opOrder: number;
+  opType: string;
+  sourcePath: string;
+  sourceName: string;
+  targetPath: string;
+  targetName: string;
+  tempPath: string | null;
+  expectedSizeBytes: number;
+  expectedMtimeMs: number;
+  isNoOp: boolean;
+  isCycleMember: boolean;
+  isCrossDevice: boolean;
+  warnings: string[];
+  blockingErrors: string[];
+}
+
+export interface FileOpPlanDto {
+  volumeId: number;
+  mode: string;
+  totalOps: number;
+  activeOps: number;
+  noOpCount: number;
+  cycleCount: number;
+  crossDeviceCount: number;
+  hasBlockingErrors: boolean;
+  globalWarnings: string[];
+  ops: PlannedOpDto[];
+}
+
+export interface BatchSummaryDto {
+  batchId: string;
+  opType: string;
+  status: string;
+  totalOps: number;
+  appliedOps: number;
+  failedOps: number;
+  revertedOps: number;
+  createdAt: number;
+  finishedAt: number | null;
+}
+
+export interface BatchExecutionResultDto {
+  batchId: string;
+  status: string;
+  applied: number;
+  failed: number;
+  errors: string[];
+}

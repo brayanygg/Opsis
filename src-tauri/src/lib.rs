@@ -1,4 +1,5 @@
 mod db;
+mod file_ops;
 mod metadata;
 mod models;
 mod paths;
@@ -14,6 +15,10 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::db::Database;
+use crate::file_ops::{
+    build_plan, execute_plan, list_batches, revert_batch, BatchExecutionResultDto,
+    BatchSummaryDto, FileOpPlanDto, FileOpPlanRequest,
+};
 use crate::models::{
     AppInfoDto, ImageDto, LibraryDto, ScanProgressPayload, ScanStatusDto, SeriesDto, VolumeDto,
 };
@@ -160,6 +165,38 @@ fn prune_thumb_cache(state: State<'_, AppState>) -> (usize, u64) {
 #[tauri::command]
 fn clear_thumb_cache(state: State<'_, AppState>) -> usize {
     clear_cache(&state.thumb_cache_dir)
+}
+
+#[tauri::command]
+fn plan_file_ops(
+    state: State<'_, AppState>,
+    request: FileOpPlanRequest,
+) -> Result<FileOpPlanDto, String> {
+    build_plan(&state.db, &request).map_err(Into::into)
+}
+
+#[tauri::command]
+fn execute_file_ops(
+    state: State<'_, AppState>,
+    request: FileOpPlanRequest,
+) -> Result<BatchExecutionResultDto, String> {
+    execute_plan(&state.db, &request).map_err(Into::into)
+}
+
+#[tauri::command]
+fn revert_file_batch(
+    state: State<'_, AppState>,
+    batch_id: String,
+) -> Result<BatchExecutionResultDto, String> {
+    revert_batch(&state.db, &batch_id).map_err(Into::into)
+}
+
+#[tauri::command]
+fn list_file_batches(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<BatchSummaryDto>, String> {
+    list_batches(&state.db, limit.unwrap_or(10)).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -324,6 +361,10 @@ pub fn run() {
             get_cache_stats,
             prune_thumb_cache,
             clear_thumb_cache,
+            plan_file_ops,
+            execute_file_ops,
+            revert_file_batch,
+            list_file_batches,
             get_scan_status,
             cancel_scan,
             start_scan
