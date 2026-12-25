@@ -419,7 +419,7 @@ export default function App() {
       <header className="topbar">
         <div className="brand">
           <span className="brand-dot" />
-          <strong>Visor</strong>
+          <strong>Opsis</strong>
           <span className="badge">v0.1.0 · Local-First</span>
         </div>
 

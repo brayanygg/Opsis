@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum VisorError {
+pub enum OpsisError {
     #[error("Error de base de datos: {0}")]
     Db(#[from] rusqlite::Error),
 
@@ -19,8 +19,8 @@ pub enum VisorError {
     Internal(String),
 }
 
-impl From<VisorError> for String {
-    fn from(err: VisorError) -> Self {
+impl From<OpsisError> for String {
+    fn from(err: OpsisError) -> Self {
         err.to_string()
     }
 }

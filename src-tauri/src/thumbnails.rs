@@ -12,7 +12,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, GenericImageView, ImageFormat};
 use serde::{Deserialize, Serialize};
 
-use crate::models::VisorError;
+use crate::models::OpsisError;
 use crate::paths::to_native_path;
 
 pub const THUMB_MAX_WIDTH: u32 = 420;
@@ -102,7 +102,7 @@ pub fn get_or_generate_thumbnail(
     cache_dir: &Path,
     job: &ThumbJob,
     max_width: u32,
-) -> Result<Vec<u8>, VisorError> {
+) -> Result<Vec<u8>, OpsisError> {
     fs::create_dir_all(cache_dir)?;
     let target_path = cached_variant_path(cache_dir, &job.cache_key, max_width);
     let quality = if max_width > THUMB_MAX_WIDTH {
@@ -120,14 +120,14 @@ pub fn get_or_generate_thumbnail(
 
     let source_path = to_native_path(&job.file_path_norm);
     let format = image_format_from_ext(&job.extension).ok_or_else(|| {
-        VisorError::InvalidPath(format!("Formato no soportado para miniatura: {}", job.extension))
+        OpsisError::InvalidPath(format!("Formato no soportado para miniatura: {}", job.extension))
     })?;
 
     let mut reader = image::ImageReader::open(&source_path)?;
     reader.set_format(format);
     let decoded = reader
         .decode()
-        .map_err(|e| VisorError::Internal(format!("Error decodificando imagen: {}", e)))?;
+        .map_err(|e| OpsisError::Internal(format!("Error decodificando imagen: {}", e)))?;
 
     let oriented = apply_exif_orientation(decoded, job.exif_orientation);
     let (src_w, src_h) = oriented.dimensions();
@@ -143,17 +143,17 @@ pub fn get_or_generate_thumbnail(
             rgb_src.into_raw(),
             fast_image_resize::PixelType::U8x3,
         )
-        .map_err(|e| VisorError::Internal(format!("Error preparando resize: {}", e)))?;
+        .map_err(|e| OpsisError::Internal(format!("Error preparando resize: {}", e)))?;
 
         let mut dst_fir = FirImage::new(dst_w, dst_h, fast_image_resize::PixelType::U8x3);
         let mut resizer = Resizer::new();
         let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom));
         resizer
             .resize(&src_fir, &mut dst_fir, &options)
-            .map_err(|e| VisorError::Internal(format!("Error redimensionando imagen: {}", e)))?;
+            .map_err(|e| OpsisError::Internal(format!("Error redimensionando imagen: {}", e)))?;
 
         image::RgbImage::from_raw(dst_w, dst_h, dst_fir.into_vec())
-            .ok_or_else(|| VisorError::Internal("Error reconstruyendo buffer RGB".into()))?
+            .ok_or_else(|| OpsisError::Internal("Error reconstruyendo buffer RGB".into()))?
     };
 
     let mut jpeg_bytes = Vec::with_capacity(32 * 1024);
@@ -166,7 +166,7 @@ pub fn get_or_generate_thumbnail(
                 rgb_out.height(),
                 image::ExtendedColorType::Rgb8,
             )
-            .map_err(|e| VisorError::Internal(format!("Error codificando JPEG: {}", e)))?;
+            .map_err(|e| OpsisError::Internal(format!("Error codificando JPEG: {}", e)))?;
     }
 
     // Atomic write so concurrent readers never observe partial JPEGs.
@@ -216,17 +216,17 @@ pub fn transcode_to_browser_jpeg(
     extension: &str,
     exif_orientation: i64,
     quality: u8,
-) -> Result<Vec<u8>, VisorError> {
+) -> Result<Vec<u8>, OpsisError> {
     let source_path = to_native_path(file_path_norm);
     let format = image_format_from_ext(extension).ok_or_else(|| {
-        VisorError::InvalidPath(format!("Formato no soportado para transcodificación: {}", extension))
+        OpsisError::InvalidPath(format!("Formato no soportado para transcodificación: {}", extension))
     })?;
 
     let mut reader = image::ImageReader::open(&source_path)?;
     reader.set_format(format);
     let decoded = reader
         .decode()
-        .map_err(|e| VisorError::Internal(format!("Error decodificando imagen: {}", e)))?;
+        .map_err(|e| OpsisError::Internal(format!("Error decodificando imagen: {}", e)))?;
 
     let oriented = apply_exif_orientation(decoded, exif_orientation);
     let rgb = oriented.to_rgb8();
@@ -240,7 +240,7 @@ pub fn transcode_to_browser_jpeg(
             rgb.height(),
             image::ExtendedColorType::Rgb8,
         )
-        .map_err(|e| VisorError::Internal(format!("Error codificando JPEG: {}", e)))?;
+        .map_err(|e| OpsisError::Internal(format!("Error codificando JPEG: {}", e)))?;
     Ok(jpeg_bytes)
 }
 

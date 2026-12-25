@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Capability principal para Visor","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-open"]}}
+{"default":{"identifier":"default","description":"Capability principal para Opsis","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-open"]}}

@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::models::{ImageDto, LibraryDto, SeriesDto, VisorError, VolumeDto};
+use crate::models::{ImageDto, LibraryDto, SeriesDto, OpsisError, VolumeDto};
 use crate::sequence::{fold_ascii_lower, parse_folder_sequence};
 use crate::thumbnails::ThumbJob;
 
@@ -15,7 +15,7 @@ pub struct Database {
 }
 
 impl Database {
-    pub fn open(db_path: &Path) -> Result<Self, VisorError> {
+    pub fn open(db_path: &Path) -> Result<Self, OpsisError> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -27,7 +27,7 @@ impl Database {
     }
 
     #[cfg(test)]
-    pub fn open_in_memory() -> Result<Self, VisorError> {
+    pub fn open_in_memory() -> Result<Self, OpsisError> {
         let conn = Connection::open_in_memory()?;
         Self::configure_and_migrate(&conn)?;
         Ok(Self {
@@ -35,18 +35,18 @@ impl Database {
         })
     }
 
-    pub fn with_conn<T, F>(&self, f: F) -> Result<T, VisorError>
+    pub fn with_conn<T, F>(&self, f: F) -> Result<T, OpsisError>
     where
-        F: FnOnce(&mut Connection) -> Result<T, VisorError>,
+        F: FnOnce(&mut Connection) -> Result<T, OpsisError>,
     {
         let mut guard = self
             .conn
             .lock()
-            .map_err(|_| VisorError::Internal("No se pudo bloquear la conexión SQLite".into()))?;
+            .map_err(|_| OpsisError::Internal("No se pudo bloquear la conexión SQLite".into()))?;
         f(&mut guard)
     }
 
-    fn configure_and_migrate(conn: &Connection) -> Result<(), VisorError> {
+    fn configure_and_migrate(conn: &Connection) -> Result<(), OpsisError> {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -161,7 +161,7 @@ impl Database {
         table: &str,
         column: &str,
         definition: &str,
-    ) -> Result<(), VisorError> {
+    ) -> Result<(), OpsisError> {
         let pragma = format!("PRAGMA table_info({})", table);
         let mut stmt = conn.prepare(&pragma)?;
         let existing: Vec<String> = stmt
@@ -177,7 +177,7 @@ impl Database {
         Ok(())
     }
 
-    pub fn upsert_library(&self, name: &str, root_path: &str) -> Result<i64, VisorError> {
+    pub fn upsert_library(&self, name: &str, root_path: &str) -> Result<i64, OpsisError> {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO libraries (name, root_path) VALUES (?1, ?2)
@@ -193,7 +193,7 @@ impl Database {
         })
     }
 
-    pub fn mark_library_scanned(&self, library_id: i64) -> Result<(), VisorError> {
+    pub fn mark_library_scanned(&self, library_id: i64) -> Result<(), OpsisError> {
         let now = now_ms();
         self.with_conn(|conn| {
             conn.execute(
@@ -204,7 +204,7 @@ impl Database {
         })
     }
 
-    pub fn list_libraries(&self) -> Result<Vec<LibraryDto>, VisorError> {
+    pub fn list_libraries(&self) -> Result<Vec<LibraryDto>, OpsisError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT l.id, l.name, l.root_path, l.last_scanned_at,
@@ -236,14 +236,14 @@ impl Database {
         })
     }
 
-    pub fn remove_library(&self, library_id: i64) -> Result<(), VisorError> {
+    pub fn remove_library(&self, library_id: i64) -> Result<(), OpsisError> {
         self.with_conn(|conn| {
             conn.execute("DELETE FROM libraries WHERE id = ?1", params![library_id])?;
             Ok(())
         })
     }
 
-    pub fn list_series(&self, library_id: i64) -> Result<Vec<SeriesDto>, VisorError> {
+    pub fn list_series(&self, library_id: i64) -> Result<Vec<SeriesDto>, OpsisError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT s.id, s.library_id, s.display_name, s.normalized_key,
@@ -290,7 +290,7 @@ impl Database {
         })
     }
 
-    pub fn list_volumes(&self, series_id: i64) -> Result<Vec<VolumeDto>, VisorError> {
+    pub fn list_volumes(&self, series_id: i64) -> Result<Vec<VolumeDto>, OpsisError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT v.id, v.series_id, v.folder_path, v.folder_name, v.order_index,
@@ -332,7 +332,7 @@ impl Database {
         })
     }
 
-    pub fn list_images(&self, volume_id: i64) -> Result<Vec<ImageDto>, VisorError> {
+    pub fn list_images(&self, volume_id: i64) -> Result<Vec<ImageDto>, OpsisError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, volume_id, file_path, file_name, extension, size_bytes, mtime_ms,
@@ -373,7 +373,7 @@ impl Database {
     pub fn get_image_media_ref(
         &self,
         image_id: i64,
-    ) -> Result<Option<(String, String, String, String, i64)>, VisorError> {
+    ) -> Result<Option<(String, String, String, String, i64)>, OpsisError> {
         self.with_conn(|conn| {
             let row = conn
                 .query_row(
@@ -387,7 +387,7 @@ impl Database {
         })
     }
 
-    pub fn get_thumb_jobs_for_ids(&self, image_ids: &[i64]) -> Result<Vec<ThumbJob>, VisorError> {
+    pub fn get_thumb_jobs_for_ids(&self, image_ids: &[i64]) -> Result<Vec<ThumbJob>, OpsisError> {
         if image_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -429,7 +429,7 @@ impl Database {
         &self,
         volume_id: i64,
         image_id: Option<i64>,
-    ) -> Result<(), VisorError> {
+    ) -> Result<(), OpsisError> {
         self.with_conn(|conn| {
             if let Some(iid) = image_id {
                 let belongs: Option<i64> = conn
@@ -440,7 +440,7 @@ impl Database {
                     )
                     .optional()?;
                 if belongs.is_none() {
-                    return Err(VisorError::InvalidPath(
+                    return Err(OpsisError::InvalidPath(
                         "La imagen seleccionada no pertenece a esta carpeta".into(),
                     ));
                 }
@@ -458,7 +458,7 @@ impl Database {
         &self,
         series_id: i64,
         image_id: Option<i64>,
-    ) -> Result<(), VisorError> {
+    ) -> Result<(), OpsisError> {
         self.with_conn(|conn| {
             if let Some(iid) = image_id {
                 let belongs: Option<i64> = conn
@@ -471,7 +471,7 @@ impl Database {
                     )
                     .optional()?;
                 if belongs.is_none() {
-                    return Err(VisorError::InvalidPath(
+                    return Err(OpsisError::InvalidPath(
                         "La imagen seleccionada no pertenece a esta serie".into(),
                     ));
                 }
@@ -490,7 +490,7 @@ impl Database {
         &self,
         volume_id: i64,
         ordered_image_ids: &[i64],
-    ) -> Result<(), VisorError> {
+    ) -> Result<(), OpsisError> {
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
             let existing: HashSet<i64> = {
@@ -499,13 +499,13 @@ impl Database {
                 rows.collect::<Result<HashSet<_>, _>>()?
             };
             if existing.len() != ordered_image_ids.len() {
-                return Err(VisorError::InvalidPath(
+                return Err(OpsisError::InvalidPath(
                     "La lista de imágenes no coincide con el contenido del volumen".into(),
                 ));
             }
             for &id in ordered_image_ids {
                 if !existing.contains(&id) {
-                    return Err(VisorError::InvalidPath(format!(
+                    return Err(OpsisError::InvalidPath(format!(
                         "La imagen {} no pertenece al volumen {}",
                         id, volume_id
                     )));
@@ -523,7 +523,7 @@ impl Database {
     }
 
     /// Clears manual `custom_order` values for a volume, returning it to automatic natural sort.
-    pub fn reset_volume_custom_order(&self, volume_id: i64) -> Result<(), VisorError> {
+    pub fn reset_volume_custom_order(&self, volume_id: i64) -> Result<(), OpsisError> {
         self.with_conn(|conn| {
             conn.execute(
                 "UPDATE images SET custom_order = NULL WHERE volume_id = ?1",
@@ -539,7 +539,7 @@ impl Database {
         &self,
         target_series_id: i64,
         source_series_ids: &[i64],
-    ) -> Result<(), VisorError> {
+    ) -> Result<(), OpsisError> {
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
             let target_library: i64 = tx.query_row(
@@ -586,7 +586,7 @@ impl Database {
 
     /// Separates a volume out of a multi-volume series into its own locked 1-volume series.
     /// Returns the newly created `series_id`.
-    pub fn split_volume_to_new_series(&self, volume_id: i64) -> Result<i64, VisorError> {
+    pub fn split_volume_to_new_series(&self, volume_id: i64) -> Result<i64, OpsisError> {
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
             let (old_series_id, folder_name): (i64, String) = tx.query_row(
@@ -600,7 +600,7 @@ impl Database {
                 |r| r.get(0),
             )?;
             if vol_count <= 1 {
-                return Err(VisorError::InvalidPath(
+                return Err(OpsisError::InvalidPath(
                     "Este volumen ya está en su propia serie".into(),
                 ));
             }
@@ -648,7 +648,7 @@ impl Database {
 
     /// Triggers conservative automatic grouping of sequential folders in a library.
     /// Respects all series with `grouping_locked = 1`.
-    pub fn regroup_library(&self, library_id: i64) -> Result<usize, VisorError> {
+    pub fn regroup_library(&self, library_id: i64) -> Result<usize, OpsisError> {
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
             let groups = auto_group_library_series_tx(&tx, library_id)?;
@@ -658,7 +658,7 @@ impl Database {
     }
 }
 
-fn reindex_series_volumes_tx(tx: &rusqlite::Transaction<'_>, series_id: i64) -> Result<(), VisorError> {
+fn reindex_series_volumes_tx(tx: &rusqlite::Transaction<'_>, series_id: i64) -> Result<(), OpsisError> {
     let mut vols: Vec<(i64, String)> = {
         let mut stmt =
             tx.prepare("SELECT id, folder_name FROM volumes WHERE series_id = ?1")?;
@@ -694,7 +694,7 @@ fn reindex_series_volumes_tx(tx: &rusqlite::Transaction<'_>, series_id: i64) -> 
 pub fn auto_group_library_series_tx(
     tx: &rusqlite::Transaction<'_>,
     library_id: i64,
-) -> Result<usize, VisorError> {
+) -> Result<usize, OpsisError> {
     #[derive(Clone)]
     struct EligibleVolume {
         volume_id: i64,

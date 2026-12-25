@@ -1,12 +1,12 @@
 [package]
-name = "visor"
+name = "opsis"
 version = "0.1.0"
-description = "Visor de imágenes local-first multiplataforma"
-authors = ["Visor"]
+description = "Opsis — visor de imágenes local-first multiplataforma"
+authors = ["Opsis"]
 edition = "2021"
 
 [lib]
-name = "visor_lib"
+name = "opsis_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

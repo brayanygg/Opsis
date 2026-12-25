@@ -1,6 +1,6 @@
-# Visor
+# Opsis
 
-Visor de imágenes de escritorio **local-first**, ligero y multiplataforma (**Windows y Linux**), construido con **Tauri v2 + Rust + React/TypeScript + SQLite**.
+**Opsis** es un visor de imágenes de escritorio **local-first**, ligero y multiplataforma (**Windows y Linux**), construido con **Tauri v2 + Rust + React/TypeScript + SQLite**.
 
 ## Características principales
 

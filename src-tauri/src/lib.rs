@@ -323,7 +323,7 @@ pub fn run() {
                 .app_cache_dir()
                 .expect("No se pudo obtener el directorio de caché de la aplicación");
 
-            let db_path = app_data_dir.join("visor.sqlite3");
+            let db_path = app_data_dir.join("opsis.sqlite3");
             let thumb_cache_dir = app_cache_dir.join("thumbnails");
             std::fs::create_dir_all(&thumb_cache_dir)?;
 
@@ -370,5 +370,5 @@ pub fn run() {
             start_scan
         ])
         .run(tauri::generate_context!())
-        .expect("Error al ejecutar Visor");
+        .expect("Error al ejecutar Opsis");
 }

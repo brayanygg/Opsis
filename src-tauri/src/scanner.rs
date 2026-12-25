@@ -8,7 +8,7 @@ use walkdir::WalkDir;
 
 use crate::db::{auto_group_library_series_tx, now_ms, Database};
 use crate::metadata::{inspect_image_file, is_supported_scan_extension, lowercase_extension};
-use crate::models::{ScanProgressPayload, VisorError};
+use crate::models::{ScanProgressPayload, OpsisError};
 use crate::paths::{
     basic_normalized_key, compute_parent_context, display_name_from_normalized, normalize_path_str,
 };
@@ -35,12 +35,12 @@ pub fn scan_library<F>(
     cancel_flag: &AtomicBool,
     follow_symlinks: bool,
     mut on_progress: F,
-) -> Result<ScanProgressPayload, VisorError>
+) -> Result<ScanProgressPayload, OpsisError>
 where
     F: FnMut(ScanProgressPayload),
 {
     if !root_path.exists() || !root_path.is_dir() {
-        return Err(VisorError::InvalidPath(format!(
+        return Err(OpsisError::InvalidPath(format!(
             "La ruta no existe o no es una carpeta: {}",
             root_path.display()
         )));
@@ -373,7 +373,7 @@ fn ensure_series_and_volume(
     library_id: i64,
     root_norm: &str,
     folder_norm: &str,
-) -> Result<i64, VisorError> {
+) -> Result<i64, OpsisError> {
     let folder_name = display_name_from_normalized(folder_norm);
     let parent_context = compute_parent_context(root_norm, folder_norm);
     let normalized_key = basic_normalized_key(&folder_name);

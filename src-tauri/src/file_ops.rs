@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{now_ms, Database};
 use crate::metadata::{compute_content_fingerprint, lowercase_extension};
-use crate::models::VisorError;
+use crate::models::OpsisError;
 use crate::paths::{
     basic_normalized_key, compute_parent_context, display_name_from_normalized, normalize_path_str,
     normalize_raw_str, to_native_path,
@@ -181,7 +181,7 @@ fn make_temp_path_in_same_dir(source_norm: &str, tag: &str, order: usize, ext: &
     } else {
         format!(".{}", ext)
     };
-    format!("{}/.visor_tmp_{}_{}{}", parent, tag, order, suffix)
+    format!("{}/.opsis_tmp_{}_{}{}", parent, tag, order, suffix)
 }
 
 fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
@@ -234,10 +234,10 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
 
 /// Builds a dry-run plan for renaming or moving all images in `volume_id`
 /// according to the current effective order (`COALESCE(custom_order, sort_index)`).
-pub fn build_plan(db: &Database, req: &FileOpPlanRequest) -> Result<FileOpPlanDto, VisorError> {
+pub fn build_plan(db: &Database, req: &FileOpPlanRequest) -> Result<FileOpPlanDto, OpsisError> {
     let mode = req.mode.trim().to_ascii_lowercase();
     if mode != "rename" && mode != "move" {
-        return Err(VisorError::InvalidPath(format!(
+        return Err(OpsisError::InvalidPath(format!(
             "Modo de operación no soportado: {}",
             req.mode
         )));
@@ -271,7 +271,7 @@ pub fn build_plan(db: &Database, req: &FileOpPlanRequest) -> Result<FileOpPlanDt
     let target_dir_norm = if mode == "move" {
         let raw = req.target_folder.as_deref().unwrap_or("").trim();
         if raw.is_empty() {
-            return Err(VisorError::InvalidPath(
+            return Err(OpsisError::InvalidPath(
                 "Debes seleccionar una carpeta de destino.".to_string(),
             ));
         }
@@ -519,16 +519,16 @@ fn verify_file_unchanged(
     native_path: &Path,
     expected_size: i64,
     expected_mtime_ms: i64,
-) -> Result<(), VisorError> {
+) -> Result<(), OpsisError> {
     let meta = fs::metadata(native_path).map_err(|_| {
-        VisorError::InvalidPath(format!(
+        OpsisError::InvalidPath(format!(
             "El archivo no existe o no es accesible: {}",
             native_path.display()
         ))
     })?;
     let actual_size = meta.len() as i64;
     if actual_size != expected_size {
-        return Err(VisorError::InvalidPath(format!(
+        return Err(OpsisError::InvalidPath(format!(
             "El archivo cambió de tamaño desde el dry-run ({} vs {} bytes).",
             actual_size, expected_size
         )));
@@ -541,7 +541,7 @@ fn verify_file_unchanged(
         .unwrap_or(0);
     // Allow 1ms rounding difference across filesystems.
     if (actual_mtime - expected_mtime_ms).abs() > 2 {
-        return Err(VisorError::InvalidPath(
+        return Err(OpsisError::InvalidPath(
             "El archivo fue modificado externamente después de generar la previsualización."
                 .to_string(),
         ));
@@ -551,7 +551,7 @@ fn verify_file_unchanged(
 
 /// Safely moves `src` to `dst`. If `fs::rename` fails with `EXDEV`, performs
 /// `copy -> fsync -> verify size & BLAKE3 fingerprint -> remove src`.
-fn move_file_safe(src: &Path, dst: &Path) -> Result<(), VisorError> {
+fn move_file_safe(src: &Path, dst: &Path) -> Result<(), OpsisError> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -563,7 +563,7 @@ fn move_file_safe(src: &Path, dst: &Path) -> Result<(), VisorError> {
 
             if let Err(copy_err) = fs::copy(src, dst) {
                 let _ = fs::remove_file(dst);
-                return Err(VisorError::Io(copy_err));
+                return Err(OpsisError::Io(copy_err));
             }
             // fsync destination file before verification.
             if let Ok(dst_file) = File::open(dst) {
@@ -573,14 +573,14 @@ fn move_file_safe(src: &Path, dst: &Path) -> Result<(), VisorError> {
             let dst_fp = compute_content_fingerprint(dst, dst_size)?;
             if dst_size != src_size || dst_fp != src_fp {
                 let _ = fs::remove_file(dst);
-                return Err(VisorError::Internal(
+                return Err(OpsisError::Internal(
                     "Falló la verificación de integridad tras copia entre particiones; origen intacto.".into(),
                 ));
             }
             fs::remove_file(src)?;
             Ok(())
         }
-        Err(err) => Err(VisorError::Io(err)),
+        Err(err) => Err(OpsisError::Io(err)),
     }
 }
 
@@ -589,10 +589,10 @@ fn move_file_safe(src: &Path, dst: &Path) -> Result<(), VisorError> {
 pub fn execute_plan(
     db: &Database,
     req: &FileOpPlanRequest,
-) -> Result<BatchExecutionResultDto, VisorError> {
+) -> Result<BatchExecutionResultDto, OpsisError> {
     let plan = build_plan(db, req)?;
     if plan.has_blocking_errors {
-        return Err(VisorError::InvalidPath(
+        return Err(OpsisError::InvalidPath(
             "El plan contiene errores bloqueantes; corrige las colisiones o nombres antes de ejecutar.".into(),
         ));
     }
@@ -806,7 +806,7 @@ pub fn execute_plan(
 
 /// Reverts a batch in exact reverse order (`op_order DESC`), using a two-phase
 /// temp rename whenever reverting involves cycles/case-only changes.
-pub fn revert_batch(db: &Database, batch_id: &str) -> Result<BatchExecutionResultDto, VisorError> {
+pub fn revert_batch(db: &Database, batch_id: &str) -> Result<BatchExecutionResultDto, OpsisError> {
     struct JournalRow {
         op_order: i64,
         source_path: String,
@@ -971,14 +971,14 @@ pub fn revert_batch(db: &Database, batch_id: &str) -> Result<BatchExecutionResul
 fn sync_db_after_file_moves(
     db: &Database,
     moves: &[(i64, String, String)],
-) -> Result<(), VisorError> {
+) -> Result<(), OpsisError> {
     db.with_conn(|conn| {
         let tx = conn.transaction()?;
         let mut touched_volumes: HashSet<i64> = HashSet::new();
 
         // Pass 1: park affected rows under unique temp file_path values to avoid UNIQUE collisions in cycles.
         for (idx, (image_id, _, _)) in moves.iter().enumerate() {
-            let tmp_db_path = format!("__visor_db_swap__{}_{}", image_id, idx);
+            let tmp_db_path = format!("__opsis_db_swap__{}_{}", image_id, idx);
             tx.execute(
                 "UPDATE images SET file_path = ?1 WHERE id = ?2",
                 params![tmp_db_path, image_id],
@@ -1121,7 +1121,7 @@ fn sync_db_after_file_moves(
 }
 
 /// Lists recent file operation batches (including any stuck `in_progress` batches for crash recovery).
-pub fn list_batches(db: &Database, limit: usize) -> Result<Vec<BatchSummaryDto>, VisorError> {
+pub fn list_batches(db: &Database, limit: usize) -> Result<Vec<BatchSummaryDto>, OpsisError> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT b.id, b.op_type, b.status, b.total_ops, b.created_at, b.finished_at,
@@ -1327,7 +1327,7 @@ mod tests {
         let dir = tmp.path().join("Recover");
         fs::create_dir_all(&dir).unwrap();
         let orig = dir.join("01.png");
-        let staged = dir.join(".visor_tmp_recover_0.png");
+        let staged = dir.join(".opsis_tmp_recover_0.png");
         let target = dir.join("02.png");
         let payload = tiny_png_with_tag(0x55);
         // Simulate Phase A having moved 01.png -> temp_path before Phase B failed.

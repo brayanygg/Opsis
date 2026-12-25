@@ -5,10 +5,10 @@ use std::time::Instant;
 use image::{ImageBuffer, ImageFormat, Rgb};
 use tempfile::TempDir;
 
-use visor_lib::db::Database;
-use visor_lib::file_ops::{build_plan, FileOpPlanRequest};
-use visor_lib::scanner::scan_library;
-use visor_lib::thumbnails::{
+use opsis_lib::db::Database;
+use opsis_lib::file_ops::{build_plan, FileOpPlanRequest};
+use opsis_lib::scanner::scan_library;
+use opsis_lib::thumbnails::{
     get_or_generate_thumbnail, prune_lru_cache, ThumbJob, DISPLAY_MAX_WIDTH, THUMB_MAX_WIDTH,
 };
 
