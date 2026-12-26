@@ -27,7 +27,30 @@ pub fn normalize_path_str(path: &Path) -> String {
 /// Pure string normalization helper (useful for cross-platform unit tests).
 pub fn normalize_raw_str(raw: &str) -> String {
     let stripped = strip_windows_verbatim_prefix(raw);
-    let mut normalized = stripped.replace('\\', "/");
+    let replaced = stripped.replace('\\', "/");
+
+    // Collapse duplicate slashes while preserving a leading `//` for UNC paths (`//server/share`).
+    let mut normalized = String::with_capacity(replaced.len());
+    let mut chars = replaced.chars().peekable();
+    let is_unc = replaced.starts_with("//") && !replaced.starts_with("///");
+    if is_unc {
+        normalized.push_str("//");
+        while chars.peek() == Some(&'/') {
+            chars.next();
+        }
+    }
+    let mut prev_slash = false;
+    for ch in chars {
+        if ch == '/' {
+            if !prev_slash {
+                normalized.push('/');
+            }
+            prev_slash = true;
+        } else {
+            normalized.push(ch);
+            prev_slash = false;
+        }
+    }
 
     // Preserve root `/` on Unix and `C:/` on Windows while trimming trailing slashes.
     while normalized.len() > 1 && normalized.ends_with('/') {
@@ -39,6 +62,24 @@ pub fn normalize_raw_str(raw: &str) -> String {
     }
 
     normalized
+}
+
+/// Returns the canonical deduplication key for a normalized path string.
+///
+/// On Windows, paths are compared case-insensitively (`D:/Manga` == `d:/manga`).
+/// On Linux/Unix, case sensitivity is preserved (`/mnt/Manga` != `/mnt/manga`).
+pub fn canonical_key(normalized: &str) -> String {
+    canonical_key_for_platform(normalized, cfg!(windows))
+}
+
+/// Platform-parameterized helper for unit testing Windows and Linux rules.
+pub fn canonical_key_for_platform(normalized: &str, case_insensitive: bool) -> String {
+    let clean = normalize_raw_str(normalized);
+    if case_insensitive {
+        clean.to_lowercase()
+    } else {
+        clean
+    }
 }
 
 /// Converts a normalized path back into a native `PathBuf` for filesystem operations.
@@ -114,8 +155,33 @@ mod tests {
     fn normalizes_separators_and_trailing_slashes() {
         assert_eq!(normalize_raw_str(r"\\?\C:\Fotos\Playa 1\"), "C:/Fotos/Playa 1");
         assert_eq!(normalize_raw_str("/home/user/fotos///"), "/home/user/fotos");
+        assert_eq!(normalize_raw_str("/home//user///fotos//"), "/home/user/fotos");
+        assert_eq!(
+            normalize_raw_str(r"\\?\UNC\server\share\\Fotos\Vol 1\"),
+            "//server/share/Fotos/Vol 1"
+        );
         assert_eq!(normalize_raw_str("/"), "/");
         assert_eq!(normalize_raw_str(r"C:\"), "C:/");
+    }
+
+    #[test]
+    fn computes_platform_canonical_keys() {
+        assert_eq!(
+            canonical_key_for_platform(r"\\?\D:\Manga\\Cap 01\", true),
+            "d:/manga/cap 01"
+        );
+        assert_eq!(
+            canonical_key_for_platform("d:/manga/cap 01", true),
+            "d:/manga/cap 01"
+        );
+        assert_eq!(
+            canonical_key_for_platform("/mnt/Manga//Cap 01/", false),
+            "/mnt/Manga/Cap 01"
+        );
+        assert_ne!(
+            canonical_key_for_platform("/mnt/Manga", false),
+            canonical_key_for_platform("/mnt/manga", false)
+        );
     }
 
     #[test]

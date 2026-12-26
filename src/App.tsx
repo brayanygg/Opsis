@@ -1,38 +1,55 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
-import { buildMediaUrl, formatBytes } from "./media";
 import { CascadeView } from "./components/CascadeView";
 import { DetailView } from "./components/DetailView";
 import { FileOpsModal } from "./components/FileOpsModal";
+import { LibraryView } from "./components/LibraryView";
+import { SeriesView } from "./components/SeriesView";
 import { ThumbnailsView } from "./components/ThumbnailsView";
+import { useIdleMouse } from "./hooks/useIdleMouse";
 import type {
   AppInfoDto,
+  AppSettingsDto,
   BatchSummaryDto,
   CacheStatsDto,
   ImageDto,
   LibraryDto,
+  LibraryItemDto,
   ScanProgressPayload,
   ScanStatusDto,
-  SeriesDto,
+  ScreenState,
   ViewMode,
   VolumeDto,
 } from "./types";
+
+interface AutoScanBanner {
+  kind: "scanning" | "ok" | "warn";
+  text: string;
+}
 
 export default function App() {
   const [appInfo, setAppInfo] = useState<AppInfoDto | null>(null);
   const [cacheStats, setCacheStats] = useState<CacheStatsDto | null>(null);
   const [libraries, setLibraries] = useState<LibraryDto[]>([]);
-  const [selectedLibraryId, setSelectedLibraryId] = useState<number | null>(null);
-  const [seriesList, setSeriesList] = useState<SeriesDto[]>([]);
-  const [selectedSeriesId, setSelectedSeriesId] = useState<number | null>(null);
+  const [libraryItems, setLibraryItems] = useState<LibraryItemDto[]>([]);
+  const [startupAutoScanLibraryId, setStartupAutoScanLibraryId] = useState<number | null>(
+    null
+  );
+
+  // Explicit 3-level navigation: library -> series -> viewer
+  const [navigation, setNavigation] = useState<ScreenState>({ screen: "library" });
   const [volumes, setVolumes] = useState<VolumeDto[]>([]);
-  const [selectedVolumeId, setSelectedVolumeId] = useState<number | null>(null);
   const [images, setImages] = useState<ImageDto[]>([]);
 
-  const [viewMode, setViewMode] = useState<ViewMode>("thumbnails");
+  // View mode defaults strictly to "detail" (order: Detallada, Cascada, Miniaturas).
+  const [viewMode, setViewMode] = useState<ViewMode>("detail");
   const [detailIndex, setDetailIndex] = useState(0);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const showExitFullscreen = useIdleMouse(isFullscreen, 2500);
+
   const [followSymlinks, setFollowSymlinks] = useState(false);
   const [mergeSelection, setMergeSelection] = useState<number[]>([]);
   const [showFileOps, setShowFileOps] = useState(false);
@@ -40,9 +57,39 @@ export default function App() {
 
   const [isScanning, setIsScanning] = useState(false);
   const [progress, setProgress] = useState<ScanProgressPayload | null>(null);
+  const [scanToast, setScanToast] = useState<string | null>(null);
+  const [autoScanStatus, setAutoScanStatus] = useState<AutoScanBanner | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const autoScanInFlightRef = useRef(false);
+  const startupAutoScanCheckedRef = useRef(false);
+  const toastTimerRef = useRef<number | null>(null);
+  const autoScanTimerRef = useRef<number | null>(null);
+
   const platform = appInfo?.platform;
+
+  const scheduleToastClear = useCallback((ms = 7000) => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setScanToast(null);
+      toastTimerRef.current = null;
+    }, ms);
+  }, []);
+
+  const scheduleAutoScanClear = useCallback((ms = 5000) => {
+    if (autoScanTimerRef.current !== null) window.clearTimeout(autoScanTimerRef.current);
+    autoScanTimerRef.current = window.setTimeout(() => {
+      setAutoScanStatus(null);
+      autoScanTimerRef.current = null;
+    }, ms);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (autoScanTimerRef.current !== null) window.clearTimeout(autoScanTimerRef.current);
+    };
+  }, []);
 
   const refreshCacheStats = useCallback(async () => {
     try {
@@ -64,80 +111,173 @@ export default function App() {
     }
   }, []);
 
-  const refreshLibraries = useCallback(async (preferredId?: number | null) => {
-    const libs = await invoke<LibraryDto[]>("list_libraries");
+  const refreshLibraryData = useCallback(async () => {
+    const [libs, items] = await Promise.all([
+      invoke<LibraryDto[]>("list_libraries"),
+      invoke<LibraryItemDto[]>("list_library_items"),
+    ]);
     setLibraries(libs);
-    setSelectedLibraryId((prev) => {
-      const target = preferredId ?? prev;
-      if (target && libs.some((l) => l.id === target)) return target;
-      return libs.length > 0 ? libs[0].id : null;
-    });
-  }, []);
-
-  const refreshSeries = useCallback(async (libId: number) => {
-    const list = await invoke<SeriesDto[]>("list_series", { libraryId: libId });
-    setSeriesList(list);
-    setSelectedSeriesId((prev) =>
-      prev && list.some((s) => s.id === prev)
-        ? prev
-        : list.length > 0
-          ? list[0].id
-          : null
-    );
+    setLibraryItems(items);
+    return { libs, items };
   }, []);
 
   const refreshVolumes = useCallback(async (seriesId: number) => {
     const list = await invoke<VolumeDto[]>("list_volumes", { seriesId });
     setVolumes(list);
-    setSelectedVolumeId((prev) =>
-      prev && list.some((v) => v.id === prev)
-        ? prev
-        : list.length > 0
-          ? list[0].id
-          : null
-    );
+    return list;
   }, []);
 
   const refreshImages = useCallback(async (volumeId: number) => {
     const list = await invoke<ImageDto[]>("list_images", { volumeId });
     setImages(list);
+    return list;
   }, []);
 
+  // Safe wrapper for Tauri v2 fullscreen window control.
+  const applyWindowFullscreen = useCallback(async (next: boolean) => {
+    try {
+      await getCurrentWindow().setFullscreen(next);
+    } catch {
+      // Fallback gracefully when running in plain browser preview.
+    }
+    setIsFullscreen(next);
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    applyWindowFullscreen(!isFullscreen);
+  }, [applyWindowFullscreen, isFullscreen]);
+
+  // Synchronize React fullscreen state if exited via OS shortcut (e.g., Alt+F11 / Win+Shift).
   useEffect(() => {
+    const handleResize = async () => {
+      try {
+        const current = await getCurrentWindow().isFullscreen();
+        setIsFullscreen((prev) => (prev !== current ? current : prev));
+      } catch {
+        // ignore outside Tauri runtime
+      }
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, []);
+
+  // Initial load: render Biblioteca immediately, then trigger optional startup auto-scan in background.
+  useEffect(() => {
+    let cancelled = false;
+
     invoke<AppInfoDto>("get_app_info")
       .then(setAppInfo)
       .catch((e) => setErrorMsg(String(e)));
 
-    invoke<ScanStatusDto>("get_scan_status")
-      .then((status) => {
-        setIsScanning(status.isScanning);
-        if (status.lastProgress) setProgress(status.lastProgress);
-      })
-      .catch(() => {});
-
-    refreshLibraries().catch((e) => setErrorMsg(String(e)));
     refreshCacheStats();
     refreshBatches();
-  }, [refreshLibraries, refreshCacheStats, refreshBatches]);
 
+    Promise.all([
+      refreshLibraryData(),
+      invoke<AppSettingsDto>("get_app_settings"),
+      invoke<ScanStatusDto>("get_scan_status"),
+    ])
+      .then(async ([{ libs }, settings, scanStatus]) => {
+        if (cancelled) return;
+        setStartupAutoScanLibraryId(settings.startupAutoScanLibraryId);
+        setIsScanning(scanStatus.isScanning);
+        if (scanStatus.lastProgress) setProgress(scanStatus.lastProgress);
+
+        if (
+          !startupAutoScanCheckedRef.current &&
+          settings.startupAutoScanLibraryId !== null &&
+          !scanStatus.isScanning
+        ) {
+          startupAutoScanCheckedRef.current = true;
+          const targetLib = libs.find((l) => l.id === settings.startupAutoScanLibraryId);
+          if (targetLib) {
+            autoScanInFlightRef.current = true;
+            setAutoScanStatus({ kind: "scanning", text: "Buscando novedades…" });
+            try {
+              setIsScanning(true);
+              await invoke("start_scan", {
+                rootPath: targetLib.rootPath,
+                followSymlinks: false,
+              });
+            } catch {
+              autoScanInFlightRef.current = false;
+              setIsScanning(false);
+              setAutoScanStatus({
+                kind: "warn",
+                text: "Carpeta de auto-escaneo no disponible",
+              });
+            }
+          }
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) setErrorMsg(String(e));
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshLibraryData, refreshCacheStats, refreshBatches]);
+
+  // Listen to backend scan progress events.
   useEffect(() => {
     const unlistenPromise = listen<ScanProgressPayload>(
       "scan-progress",
       (event) => {
         const payload = event.payload;
         setProgress(payload);
+
         if (
           payload.phase === "completed" ||
           payload.phase === "cancelled" ||
           payload.phase === "error"
         ) {
+          const wasAuto = autoScanInFlightRef.current;
+          autoScanInFlightRef.current = false;
           setIsScanning(false);
+
           if (payload.phase === "completed") {
-            refreshLibraries(payload.libraryId).catch(() => {});
+            refreshLibraryData().catch(() => {});
             refreshCacheStats();
-          }
-          if (payload.phase === "error" && payload.message) {
-            setErrorMsg(payload.message);
+            if (wasAuto) {
+              const totalNews =
+                payload.addedFolders + payload.addedImages + payload.updatedImages;
+              if (totalNews > 0) {
+                setAutoScanStatus({
+                  kind: "ok",
+                  text:
+                    totalNews === 1
+                      ? "1 novedad agregada"
+                      : `${totalNews} novedades agregadas`,
+                });
+              } else {
+                setAutoScanStatus({ kind: "ok", text: "Sin novedades" });
+              }
+              scheduleAutoScanClear(5000);
+            } else {
+              const msg =
+                payload.message ??
+                `Escaneo completado: ${payload.addedFolders} carpetas nuevas, ${payload.addedImages} imágenes nuevas, ${payload.skippedUnchanged} ya existentes (omitidas).`;
+              setScanToast(msg);
+              scheduleToastClear(8000);
+            }
+          } else if (payload.phase === "cancelled") {
+            if (wasAuto) {
+              setAutoScanStatus(null);
+            } else {
+              setScanToast("Escaneo cancelado.");
+              scheduleToastClear(4000);
+            }
+          } else if (payload.phase === "error") {
+            if (wasAuto) {
+              // Non-intrusive warning when startup root is temporarily disconnected/unmounted.
+              setAutoScanStatus({
+                kind: "warn",
+                text: "Carpeta de auto-escaneo no disponible",
+              });
+            } else if (payload.message) {
+              setErrorMsg(payload.message);
+            }
           }
         } else {
           setIsScanning(true);
@@ -147,61 +287,155 @@ export default function App() {
     return () => {
       unlistenPromise.then((unlisten) => unlisten());
     };
-  }, [refreshLibraries, refreshCacheStats]);
+  }, [refreshLibraryData, refreshCacheStats, scheduleAutoScanClear, scheduleToastClear]);
 
-  // Global view-mode keyboard shortcuts: 1 (Miniaturas), 2 (Cascada), 3 (Detallada).
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
-        return;
-      }
-      if (images.length === 0) return;
-      if (e.key === "1") setViewMode("thumbnails");
-      else if (e.key === "2") setViewMode("cascade");
-      else if (e.key === "3") setViewMode("detail");
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [images.length]);
+  // Derived active series and volume from navigation state.
+  const activeSeries = useMemo(() => {
+    if (navigation.screen === "library") return null;
+    return libraryItems.find((i) => i.seriesId === navigation.seriesId) ?? null;
+  }, [navigation, libraryItems]);
 
-  useEffect(() => {
-    if (selectedLibraryId === null) {
-      setSeriesList([]);
-      setSelectedSeriesId(null);
-      setMergeSelection([]);
-      return;
-    }
-    setMergeSelection([]);
-    refreshSeries(selectedLibraryId).catch((e) => setErrorMsg(String(e)));
-  }, [selectedLibraryId, libraries, refreshSeries]);
+  const activeVolume = useMemo(() => {
+    if (navigation.screen !== "viewer") return null;
+    return volumes.find((v) => v.id === navigation.volumeId) ?? null;
+  }, [navigation, volumes]);
 
+  // Load volumes whenever entering series or viewer screen.
   useEffect(() => {
-    if (selectedSeriesId === null) {
+    if (navigation.screen === "library") {
       setVolumes([]);
-      setSelectedVolumeId(null);
-      return;
-    }
-    refreshVolumes(selectedSeriesId).catch((e) => setErrorMsg(String(e)));
-  }, [selectedSeriesId, refreshVolumes]);
-
-  useEffect(() => {
-    if (selectedVolumeId === null) {
       setImages([]);
       return;
     }
-    setDetailIndex(0);
-    refreshImages(selectedVolumeId).catch((e) => setErrorMsg(String(e)));
-  }, [selectedVolumeId, refreshImages]);
+    refreshVolumes(navigation.seriesId).catch((e) => setErrorMsg(String(e)));
+  }, [navigation.screen, navigation.screen === "library" ? null : navigation.seriesId, refreshVolumes]);
 
-  const handleAddFolder = async () => {
+  // Load images whenever entering a volume in viewer screen.
+  useEffect(() => {
+    if (navigation.screen !== "viewer") {
+      setImages([]);
+      return;
+    }
+    refreshImages(navigation.volumeId).catch((e) => setErrorMsg(String(e)));
+  }, [navigation, refreshImages]);
+
+  // Strict contextual visibility of [Detallada, Cascada, Miniaturas] and Fullscreen button.
+  const showViewerControls =
+    navigation.screen === "viewer" && activeVolume !== null && images.length > 0;
+
+  // Ensure fullscreen exits if viewer controls disappear.
+  useEffect(() => {
+    if (isFullscreen && !showViewerControls) {
+      applyWindowFullscreen(false);
+    }
+  }, [isFullscreen, showViewerControls, applyWindowFullscreen]);
+
+  const goToLibrary = useCallback(() => {
+    if (isFullscreen) applyWindowFullscreen(false);
+    setShowFileOps(false);
+    setNavigation({ screen: "library" });
+  }, [isFullscreen, applyWindowFullscreen]);
+
+  const goToSeries = useCallback(
+    (seriesId: number) => {
+      if (isFullscreen) applyWindowFullscreen(false);
+      setShowFileOps(false);
+      setNavigation({ screen: "series", seriesId });
+    },
+    [isFullscreen, applyWindowFullscreen]
+  );
+
+  const openVolume = useCallback((seriesId: number, volumeId: number) => {
+    setViewMode("detail"); // Always default to Detallada when opening a chapter/folder.
+    setDetailIndex(0);
+    setNavigation({ screen: "viewer", seriesId, volumeId });
+  }, []);
+
+  const openLibraryItem = useCallback(
+    (item: LibraryItemDto) => {
+      if (item.volumeCount > 1) {
+        goToSeries(item.seriesId);
+      } else if (item.singleVolumeId !== null) {
+        openVolume(item.seriesId, item.singleVolumeId);
+      }
+    },
+    [goToSeries, openVolume]
+  );
+
+  const handleBackFromViewer = useCallback(() => {
+    if (activeSeries && activeSeries.volumeCount > 1) {
+      goToSeries(activeSeries.seriesId);
+    } else {
+      goToLibrary();
+    }
+  }, [activeSeries, goToSeries, goToLibrary]);
+
+  // Unified global keyboard shortcuts & Escape priority:
+  // Modal > Fullscreen exit > Viewer back > Series back
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
+
+      if (e.key === "Escape") {
+        if (showFileOps) {
+          e.preventDefault();
+          setShowFileOps(false);
+        } else if (isFullscreen) {
+          e.preventDefault();
+          applyWindowFullscreen(false);
+        } else if (navigation.screen === "viewer") {
+          e.preventDefault();
+          handleBackFromViewer();
+        } else if (navigation.screen === "series") {
+          e.preventDefault();
+          goToLibrary();
+        }
+        return;
+      }
+
+      if (!showViewerControls) return;
+
+      if (e.key === "F11" || (e.key.toLowerCase() === "f" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
+        e.preventDefault();
+        toggleFullscreen();
+      } else if (e.key === "1") {
+        setViewMode("detail");
+      } else if (e.key === "2") {
+        setViewMode("cascade");
+      } else if (e.key === "3") {
+        setViewMode("thumbnails");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    showFileOps,
+    isFullscreen,
+    navigation.screen,
+    showViewerControls,
+    applyWindowFullscreen,
+    handleBackFromViewer,
+    goToLibrary,
+    toggleFullscreen,
+  ]);
+
+  const handleImportFolder = async () => {
     setErrorMsg(null);
+    setScanToast(null);
     try {
       const selected = await open({
         directory: true,
         multiple: false,
-        title: "Seleccionar carpeta de imágenes",
+        title: "Seleccionar carpeta madre de imágenes (Bulk)",
       });
       if (!selected || typeof selected !== "string") return;
+      autoScanInFlightRef.current = false;
       setIsScanning(true);
       await invoke("start_scan", {
         rootPath: selected,
@@ -215,7 +449,9 @@ export default function App() {
 
   const handleRescanLibrary = async (lib: LibraryDto) => {
     setErrorMsg(null);
+    setScanToast(null);
     try {
+      autoScanInFlightRef.current = false;
       setIsScanning(true);
       await invoke("start_scan", {
         rootPath: lib.rootPath,
@@ -238,7 +474,21 @@ export default function App() {
   const handleRemoveLibrary = async (lib: LibraryDto) => {
     try {
       await invoke("remove_library", { libraryId: lib.id });
-      await refreshLibraries();
+      if (startupAutoScanLibraryId === lib.id) {
+        setStartupAutoScanLibraryId(null);
+      }
+      await refreshLibraryData();
+      setMergeSelection([]);
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  };
+
+  const handleSetStartupAutoScan = async (libraryId: number | null) => {
+    try {
+      await invoke("set_startup_auto_scan_root", { libraryId });
+      setStartupAutoScanLibraryId(libraryId);
+      setAutoScanStatus(null);
     } catch (e) {
       setErrorMsg(String(e));
     }
@@ -253,7 +503,7 @@ export default function App() {
   };
 
   const handleMergeSelected = async () => {
-    if (mergeSelection.length < 2 || selectedLibraryId === null) return;
+    if (mergeSelection.length < 2) return;
     const [targetId, ...sourceIds] = mergeSelection;
     try {
       await invoke("merge_series", {
@@ -261,21 +511,18 @@ export default function App() {
         sourceSeriesIds: sourceIds,
       });
       setMergeSelection([]);
-      setSelectedSeriesId(targetId);
-      await refreshSeries(selectedLibraryId);
-      await refreshVolumes(targetId);
+      await refreshLibraryData();
     } catch (e) {
       setErrorMsg(String(e));
     }
   };
 
-  const handleRegroupLibrary = async () => {
-    if (selectedLibraryId === null) return;
+  const handleRegroupLibrary = async (libraryId: number) => {
     try {
-      await invoke("regroup_library", { libraryId: selectedLibraryId });
-      await refreshSeries(selectedLibraryId);
-      if (selectedSeriesId !== null) {
-        await refreshVolumes(selectedSeriesId);
+      await invoke("regroup_library", { libraryId });
+      await refreshLibraryData();
+      if (navigation.screen !== "library") {
+        await refreshVolumes(navigation.seriesId);
       }
     } catch (e) {
       setErrorMsg(String(e));
@@ -283,25 +530,28 @@ export default function App() {
   };
 
   const handleSplitVolume = async (volumeId: number) => {
-    if (selectedLibraryId === null) return;
     try {
-      const newSeriesId = await invoke<number>("split_volume", { volumeId });
-      await refreshSeries(selectedLibraryId);
-      setSelectedSeriesId(newSeriesId);
+      await invoke("split_volume", { volumeId });
+      const { items } = await refreshLibraryData();
+      if (navigation.screen === "series") {
+        const updatedVols = await refreshVolumes(navigation.seriesId);
+        if (updatedVols.length <= 1) {
+          const updatedSeries = items.find((i) => i.seriesId === navigation.seriesId);
+          if (!updatedSeries) goToLibrary();
+          else if (updatedSeries.volumeCount === 1 && updatedSeries.singleVolumeId !== null) {
+            goToLibrary();
+          }
+        }
+      } else if (navigation.screen === "viewer") {
+        goToLibrary();
+      }
     } catch (e) {
       setErrorMsg(String(e));
     }
   };
 
   const handleReorderDrop = async (sourceId: number, targetId: number) => {
-    if (
-      selectedVolumeId === null ||
-      selectedSeriesId === null ||
-      selectedLibraryId === null
-    ) {
-      return;
-    }
-
+    if (navigation.screen !== "viewer") return;
     const current = [...images];
     const fromIdx = current.findIndex((i) => i.id === sourceId);
     const toIdx = current.findIndex((i) => i.id === targetId);
@@ -313,56 +563,50 @@ export default function App() {
 
     try {
       await invoke("reorder_images", {
-        volumeId: selectedVolumeId,
+        volumeId: navigation.volumeId,
         orderedImageIds: current.map((i) => i.id),
       });
-      await refreshVolumes(selectedSeriesId);
-      await refreshSeries(selectedLibraryId);
+      await refreshVolumes(navigation.seriesId);
+      await refreshLibraryData();
     } catch (e) {
       setErrorMsg(String(e));
-      await refreshImages(selectedVolumeId);
+      await refreshImages(navigation.volumeId);
     }
   };
 
   const handleResetOrder = async () => {
-    if (
-      selectedVolumeId === null ||
-      selectedSeriesId === null ||
-      selectedLibraryId === null
-    ) {
-      return;
-    }
+    if (navigation.screen !== "viewer") return;
     try {
-      await invoke("reset_volume_custom_order", { volumeId: selectedVolumeId });
-      await refreshImages(selectedVolumeId);
-      await refreshVolumes(selectedSeriesId);
-      await refreshSeries(selectedLibraryId);
+      await invoke("reset_volume_custom_order", { volumeId: navigation.volumeId });
+      await refreshImages(navigation.volumeId);
+      await refreshVolumes(navigation.seriesId);
+      await refreshLibraryData();
     } catch (e) {
       setErrorMsg(String(e));
     }
   };
 
   const handleSetVolumeCover = async (imageId: number | null) => {
-    if (selectedVolumeId === null || selectedSeriesId === null) return;
+    if (navigation.screen !== "viewer") return;
     try {
       await invoke("set_volume_cover", {
-        volumeId: selectedVolumeId,
+        volumeId: navigation.volumeId,
         imageId,
       });
-      await refreshVolumes(selectedSeriesId);
+      await refreshVolumes(navigation.seriesId);
     } catch (e) {
       setErrorMsg(String(e));
     }
   };
 
   const handleSetSeriesCover = async (imageId: number | null) => {
-    if (selectedSeriesId === null || selectedLibraryId === null) return;
+    if (navigation.screen === "library") return;
     try {
       await invoke("set_series_cover", {
-        seriesId: selectedSeriesId,
+        seriesId: navigation.seriesId,
         imageId,
       });
-      await refreshSeries(selectedLibraryId);
+      await refreshLibraryData();
     } catch (e) {
       setErrorMsg(String(e));
     }
@@ -379,9 +623,13 @@ export default function App() {
 
   const handleAfterFileOps = async () => {
     await refreshBatches();
-    if (selectedLibraryId !== null) await refreshLibraries(selectedLibraryId);
-    if (selectedSeriesId !== null) await refreshVolumes(selectedSeriesId);
-    if (selectedVolumeId !== null) await refreshImages(selectedVolumeId);
+    await refreshLibraryData();
+    if (navigation.screen !== "library") {
+      await refreshVolumes(navigation.seriesId);
+    }
+    if (navigation.screen === "viewer") {
+      await refreshImages(navigation.volumeId);
+    }
   };
 
   const handleRevertBatch = async (batchId: string) => {
@@ -397,15 +645,6 @@ export default function App() {
   const interruptedBatch =
     recentBatches.find((b) => b.status === "in_progress") ?? null;
 
-  const activeSeries = seriesList.find((s) => s.id === selectedSeriesId) ?? null;
-  const activeVolume = volumes.find((v) => v.id === selectedVolumeId) ?? null;
-
-  const confidenceTier = (score: number) => {
-    if (score >= 0.8) return { label: "Alta", cls: "conf-high" };
-    if (score >= 0.5) return { label: "Media", cls: "conf-medium" };
-    return { label: "Baja", cls: "conf-low" };
-  };
-
   const pct =
     progress && progress.totalDiscovered > 0
       ? Math.min(
@@ -415,65 +654,108 @@ export default function App() {
       : 0;
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-dot" />
-          <strong>Opsis</strong>
-          <span className="badge">v0.1.0 · Local-First</span>
-        </div>
-
-        <div className="view-switcher" role="tablist" aria-label="Modos de vista">
-          <button
-            className={`switch-btn ${viewMode === "thumbnails" ? "active" : ""}`}
-            onClick={() => setViewMode("thumbnails")}
-            title="Modo Miniaturas (tecla 1)"
-          >
-            Miniaturas
-          </button>
-          <button
-            className={`switch-btn ${viewMode === "cascade" ? "active" : ""}`}
-            onClick={() => setViewMode("cascade")}
-            title="Modo Cascada (tecla 2)"
-          >
-            Cascada
-          </button>
-          <button
-            className={`switch-btn ${viewMode === "detail" ? "active" : ""}`}
-            onClick={() => setViewMode("detail")}
-            disabled={images.length === 0}
-            title="Modo Detallada (tecla 3)"
-          >
-            Detallada
-          </button>
-        </div>
-
-        <div className="topbar-actions">
-          <label
-            className="checkbox-label"
-            title="Desactivado por defecto por seguridad"
-          >
-            <input
-              type="checkbox"
-              checked={followSymlinks}
-              onChange={(e) => setFollowSymlinks(e.target.checked)}
-              disabled={isScanning}
-            />
-            Symlinks
-          </label>
-          {isScanning ? (
-            <button className="btn btn-danger" onClick={handleCancelScan}>
-              Cancelar
+    <div className={`app-shell ${isFullscreen ? "is-fullscreen" : ""}`}>
+      {!isFullscreen && (
+        <header className="topbar">
+          <div className="topbar-left">
+            <button
+              className="brand-btn"
+              onClick={goToLibrary}
+              title="Ir a la Biblioteca"
+            >
+              <span className="brand-dot" />
+              <strong>Opsis</strong>
             </button>
-          ) : (
-            <button className="btn btn-primary" onClick={handleAddFolder}>
-              + Agregar carpeta
-            </button>
+
+            <nav className="breadcrumbs" aria-label="Ruta de navegación">
+              <button
+                className={`crumb ${navigation.screen === "library" ? "is-current" : ""}`}
+                onClick={goToLibrary}
+              >
+                Biblioteca
+              </button>
+
+              {activeSeries &&
+                (navigation.screen === "series" || activeSeries.volumeCount > 1) && (
+                  <>
+                    <span className="crumb-sep">/</span>
+                    <button
+                      className={`crumb ${navigation.screen === "series" ? "is-current" : ""}`}
+                      onClick={() => goToSeries(activeSeries.seriesId)}
+                    >
+                      {activeSeries.displayName}
+                    </button>
+                  </>
+                )}
+
+              {navigation.screen === "viewer" && activeVolume && (
+                <>
+                  <span className="crumb-sep">/</span>
+                  <span className="crumb is-current">{activeVolume.folderName}</span>
+                </>
+              )}
+            </nav>
+          </div>
+
+          {showViewerControls && (
+            <div className="topbar-center">
+              <div className="view-switcher" role="group" aria-label="Modos de vista">
+                <button
+                  className={`switch-btn ${viewMode === "detail" ? "active" : ""}`}
+                  aria-pressed={viewMode === "detail"}
+                  onClick={() => setViewMode("detail")}
+                  title="Modo Detallada (tecla 1)"
+                >
+                  Detallada
+                </button>
+                <button
+                  className={`switch-btn ${viewMode === "cascade" ? "active" : ""}`}
+                  aria-pressed={viewMode === "cascade"}
+                  onClick={() => setViewMode("cascade")}
+                  title="Modo Cascada (tecla 2)"
+                >
+                  Cascada
+                </button>
+                <button
+                  className={`switch-btn ${viewMode === "thumbnails" ? "active" : ""}`}
+                  aria-pressed={viewMode === "thumbnails"}
+                  onClick={() => setViewMode("thumbnails")}
+                  title="Modo Miniaturas (tecla 3)"
+                >
+                  Miniaturas
+                </button>
+              </div>
+              <button
+                className="btn btn-xs fullscreen-btn"
+                onClick={toggleFullscreen}
+                title="Pantalla completa (F o F11)"
+                aria-label="Pantalla completa"
+              >
+                ⛶ Pantalla completa
+              </button>
+            </div>
           )}
-        </div>
-      </header>
 
-      {errorMsg && (
+          <div className="topbar-actions">
+            {autoScanStatus && (
+              <button
+                className={`autoscan-pill pill-${autoScanStatus.kind}`}
+                onClick={() => setAutoScanStatus(null)}
+                title="Estado de auto-escaneo al iniciar"
+              >
+                {autoScanStatus.text}
+              </button>
+            )}
+            {isScanning && !autoScanInFlightRef.current && (
+              <button className="btn btn-danger btn-xs" onClick={handleCancelScan}>
+                Cancelar escaneo
+              </button>
+            )}
+          </div>
+        </header>
+      )}
+
+      {!isFullscreen && errorMsg && (
         <div className="banner banner-error">
           <span>{errorMsg}</span>
           <button className="btn-link" onClick={() => setErrorMsg(null)}>
@@ -482,7 +764,16 @@ export default function App() {
         </div>
       )}
 
-      {interruptedBatch && (
+      {!isFullscreen && scanToast && (
+        <div className="banner banner-ok">
+          <span>{scanToast}</span>
+          <button className="btn-link" onClick={() => setScanToast(null)}>
+            Cerrar
+          </button>
+        </div>
+      )}
+
+      {!isFullscreen && interruptedBatch && (
         <div className="banner banner-error">
           <span>
             Se detectó un lote interrumpido (<code>{interruptedBatch.batchId}</code>
@@ -497,7 +788,7 @@ export default function App() {
         </div>
       )}
 
-      {progress && isScanning && (
+      {!isFullscreen && progress && isScanning && !autoScanInFlightRef.current && (
         <div className={`banner banner-progress phase-${progress.phase}`}>
           <div className="progress-header">
             <strong>
@@ -506,8 +797,9 @@ export default function App() {
               {progress.phase === "pruning" && "Actualizando índices..."}
             </strong>
             <span className="progress-stats">
-              {progress.scannedFiles}/{progress.totalDiscovered} · Nuevas:{" "}
-              {progress.indexedFiles} · Sin cambios: {progress.skippedUnchanged}
+              {progress.scannedFiles}/{progress.totalDiscovered} · Carpetas nuevas:{" "}
+              {progress.addedFolders} · Nuevas: {progress.addedImages} · Omitidas:{" "}
+              {progress.skippedUnchanged}
             </span>
           </div>
           <div className="progress-bar">
@@ -516,278 +808,164 @@ export default function App() {
         </div>
       )}
 
-      <div className="workspace">
-        <aside className="sidebar">
-          <section>
-            <h3>Bibliotecas ({libraries.length})</h3>
-            {libraries.length === 0 ? (
-              <p className="empty-hint">
-                Agrega una carpeta para iniciar el escaneo bulk incremental.
-              </p>
-            ) : (
-              <ul className="nav-list">
-                {libraries.map((lib) => (
-                  <li
-                    key={lib.id}
-                    className={selectedLibraryId === lib.id ? "active" : ""}
-                  >
-                    <button
-                      className="nav-item"
-                      onClick={() => setSelectedLibraryId(lib.id)}
-                    >
-                      <span className="nav-title">{lib.name}</span>
-                      <span className="nav-meta">{lib.imageCount} imgs</span>
-                    </button>
-                    <div className="nav-actions">
-                      <button
-                        className="btn-tiny"
-                        onClick={() => handleRescanLibrary(lib)}
-                        disabled={isScanning}
-                        title="Re-escanear incrementalmente"
-                      >
-                        ↻
-                      </button>
-                      <button
-                        className="btn-tiny"
-                        onClick={() => handleRemoveLibrary(lib)}
-                        disabled={isScanning}
-                        title="Quitar de la biblioteca (no borra archivos)"
-                      >
-                        ×
-                      </button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
+      <main className={`content ${isFullscreen ? "is-fullscreen" : ""}`}>
+        {navigation.screen === "library" && (
+          <LibraryView
+            items={libraryItems}
+            libraries={libraries}
+            startupAutoScanLibraryId={startupAutoScanLibraryId}
+            isScanning={isScanning}
+            followSymlinks={followSymlinks}
+            platform={platform}
+            appInfo={appInfo}
+            cacheStats={cacheStats}
+            mergeSelection={mergeSelection}
+            onToggleFollowSymlinks={setFollowSymlinks}
+            onImportFolder={handleImportFolder}
+            onRescanLibrary={handleRescanLibrary}
+            onRemoveLibrary={handleRemoveLibrary}
+            onRegroupLibrary={handleRegroupLibrary}
+            onSetStartupAutoScan={handleSetStartupAutoScan}
+            onOpenItem={openLibraryItem}
+            onToggleMergeSelection={toggleMergeSelection}
+            onMergeSelected={handleMergeSelected}
+            onClearMergeSelection={() => setMergeSelection([])}
+            onClearCache={handleClearCache}
+          />
+        )}
 
-          <section className="sidebar-series-section">
-            <div className="section-head">
-              <h3>Carpetas / Series ({seriesList.length})</h3>
-              {selectedLibraryId !== null && seriesList.length > 1 && (
-                <button
-                  className="btn-tiny"
-                  onClick={handleRegroupLibrary}
-                  title="Re-agrupar carpetas secuenciales (respeta series manuales)"
-                >
-                  Auto
-                </button>
-              )}
-            </div>
-            {mergeSelection.length >= 2 && (
-              <div className="merge-bar">
-                <span>{mergeSelection.length} seleccionadas</span>
-                <button
-                  className="btn btn-primary btn-xs"
-                  onClick={handleMergeSelected}
-                >
-                  Fusionar series
-                </button>
-              </div>
-            )}
-            <ul className="nav-list">
-              {seriesList.map((s) => (
-                <li
-                  key={s.id}
-                  className={selectedSeriesId === s.id ? "active" : ""}
-                >
-                  {seriesList.length > 1 && (
-                    <input
-                      type="checkbox"
-                      className="merge-check"
-                      checked={mergeSelection.includes(s.id)}
-                      onChange={() => toggleMergeSelection(s.id)}
-                      title="Seleccionar para fusionar series"
-                    />
+        {navigation.screen === "series" && activeSeries && (
+          <SeriesView
+            series={activeSeries}
+            volumes={volumes}
+            platform={platform}
+            onOpenVolume={(volumeId) => openVolume(activeSeries.seriesId, volumeId)}
+            onSplitVolume={handleSplitVolume}
+            onSetSeriesCover={handleSetSeriesCover}
+          />
+        )}
+
+        {navigation.screen === "viewer" && (
+          <>
+            {!isFullscreen && activeVolume && viewMode !== "detail" && (
+              <div className="volume-toolbar">
+                <div className="volume-toolbar-left">
+                  <button className="btn btn-xs" onClick={handleBackFromViewer}>
+                    {activeSeries && activeSeries.volumeCount > 1
+                      ? "← Capítulos"
+                      : "← Biblioteca"}
+                  </button>
+                  <span className="conf-badge">
+                    {images.length} {images.length === 1 ? "imagen" : "imágenes"}
+                  </span>
+                  {activeVolume.hasCustomOrder && (
+                    <span className="conf-badge conf-manual">Orden manual</span>
+                  )}
+                </div>
+                <div className="volume-toolbar-right">
+                  {activeVolume.coverImageId !== null && (
+                    <button
+                      className="btn btn-xs"
+                      onClick={() => handleSetVolumeCover(null)}
+                    >
+                      Portada carpeta auto
+                    </button>
+                  )}
+                  {activeSeries?.coverImageId !== null && (
+                    <button
+                      className="btn btn-xs"
+                      onClick={() => handleSetSeriesCover(null)}
+                    >
+                      Portada serie auto
+                    </button>
+                  )}
+                  {activeVolume.hasCustomOrder && (
+                    <button className="btn btn-xs" onClick={handleResetOrder}>
+                      Restablecer orden natural
+                    </button>
+                  )}
+                  {volumes.length > 1 && (
+                    <button
+                      className="btn btn-xs"
+                      onClick={() => handleSplitVolume(activeVolume.id)}
+                    >
+                      Separar volumen
+                    </button>
                   )}
                   <button
-                    className="nav-item"
-                    onClick={() => setSelectedSeriesId(s.id)}
+                    className="btn btn-xs btn-primary"
+                    onClick={() => setShowFileOps(true)}
                   >
-                    {s.effectiveCoverImageId && (
-                      <img
-                        className="sidebar-thumb"
-                        src={buildMediaUrl(
-                          "thumb",
-                          s.effectiveCoverImageId,
-                          platform
-                        )}
-                        alt=""
-                        loading="lazy"
-                        decoding="async"
-                      />
-                    )}
-                    <div className="nav-text">
-                      <span className="nav-title">
-                        {s.coverImageId !== null ? "★ " : ""}
-                        {s.displayName}
-                      </span>
-                      <span className="nav-meta">
-                        {s.parentContext ? `${s.parentContext} · ` : ""}
-                        {s.volumeCount > 1 ? `${s.volumeCount} vols · ` : ""}
-                        {s.imageCount} imgs
-                        {s.isAutoGrouped ? " · Auto" : ""}
-                        {s.groupingLocked ? " · Manual" : ""}
-                      </span>
-                    </div>
+                    Renombrar / Mover…
                   </button>
-                </li>
-              ))}
-            </ul>
-          </section>
-
-          {cacheStats && (
-            <div className="sidebar-footer">
-              <div className="cache-info">
-                <span>
-                  Caché: {cacheStats.fileCount} ({formatBytes(cacheStats.totalBytes)})
-                </span>
-                <button
-                  className="btn-tiny"
-                  onClick={handleClearCache}
-                  title="Limpiar caché de miniaturas en disco"
-                >
-                  Limpiar
-                </button>
-              </div>
-            </div>
-          )}
-        </aside>
-
-        <main className="content">
-          {activeVolume && viewMode !== "detail" && (
-            <div className="volume-toolbar">
-              <div className="volume-toolbar-left">
-                {volumes.length > 1 && (
-                  <div className="volume-tabs">
-                    {volumes.map((v) => (
-                      <button
-                        key={v.id}
-                        className={`tab ${selectedVolumeId === v.id ? "active" : ""}`}
-                        onClick={() => setSelectedVolumeId(v.id)}
-                      >
-                        {v.coverImageId !== null ? "★ " : ""}
-                        {v.folderName} ({v.fileCount})
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {(() => {
-                  const tier = confidenceTier(activeVolume.sequenceConfidence);
-                  return (
-                    <span className={`conf-badge ${tier.cls}`}>
-                      Secuencia: {tier.label} (
-                      {Math.round(activeVolume.sequenceConfidence * 100)}%)
-                    </span>
-                  );
-                })()}
-                {activeVolume.hasCustomOrder && (
-                  <span className="conf-badge conf-manual">Orden manual</span>
-                )}
-              </div>
-              <div className="volume-toolbar-right">
-                {activeVolume.coverImageId !== null && (
-                  <button
-                    className="btn btn-xs"
-                    onClick={() => handleSetVolumeCover(null)}
-                  >
-                    Portada carpeta auto
-                  </button>
-                )}
-                {activeSeries?.coverImageId !== null && (
-                  <button
-                    className="btn btn-xs"
-                    onClick={() => handleSetSeriesCover(null)}
-                  >
-                    Portada serie auto
-                  </button>
-                )}
-                {activeVolume.hasCustomOrder && (
-                  <button className="btn btn-xs" onClick={handleResetOrder}>
-                    Restablecer orden natural
-                  </button>
-                )}
-                {volumes.length > 1 && (
-                  <button
-                    className="btn btn-xs"
-                    onClick={() => handleSplitVolume(activeVolume.id)}
-                  >
-                    Separar volumen
-                  </button>
-                )}
-                <button
-                  className="btn btn-xs btn-primary"
-                  onClick={() => setShowFileOps(true)}
-                >
-                  Renombrar / Mover…
-                </button>
-              </div>
-            </div>
-          )}
-
-          {images.length === 0 ? (
-            <div className="empty-state">
-              <h2>Listo para explorar colecciones</h2>
-              <p>
-                Pulsa <strong>+ Agregar carpeta</strong> para escanear una colección y
-                navegar en modo <strong>Miniaturas</strong>, <strong>Cascada</strong>{" "}
-                o <strong>Detallada</strong>.
-              </p>
-              {appInfo && (
-                <div className="info-box">
-                  <div>
-                    <strong>BD SQLite:</strong> <code>{appInfo.dbPath}</code>
-                  </div>
-                  <div>
-                    <strong>Caché miniaturas:</strong>{" "}
-                    <code>{appInfo.thumbCacheDir}</code>
-                  </div>
-                  <div>
-                    <strong>Plataforma:</strong> {appInfo.platform} · v
-                    {appInfo.version}
-                  </div>
                 </div>
-              )}
-            </div>
-          ) : viewMode === "thumbnails" ? (
-            <ThumbnailsView
-              images={images}
-              platform={platform}
-              volumeCoverImageId={activeVolume?.coverImageId ?? null}
-              seriesCoverImageId={activeSeries?.coverImageId ?? null}
-              onOpenDetail={(idx) => {
-                setDetailIndex(idx);
-                setViewMode("detail");
-              }}
-              onReorderDrop={handleReorderDrop}
-              onSetVolumeCover={handleSetVolumeCover}
-              onSetSeriesCover={handleSetSeriesCover}
-            />
-          ) : viewMode === "cascade" ? (
-            <CascadeView
-              images={images}
-              platform={platform}
-              onOpenDetail={(idx) => {
-                setDetailIndex(idx);
-                setViewMode("detail");
-              }}
-            />
-          ) : (
-            <DetailView
-              images={images}
-              currentIndex={detailIndex}
-              platform={platform}
-              volumeCoverImageId={activeVolume?.coverImageId ?? null}
-              seriesCoverImageId={activeSeries?.coverImageId ?? null}
-              onChangeIndex={setDetailIndex}
-              onBackToGrid={() => setViewMode("thumbnails")}
-              onSetVolumeCover={handleSetVolumeCover}
-              onSetSeriesCover={handleSetSeriesCover}
-            />
-          )}
-        </main>
-      </div>
+              </div>
+            )}
+
+            {images.length === 0 ? (
+              <div className="empty-state">
+                <h3>Esta carpeta no contiene imágenes disponibles</h3>
+                <button className="btn btn-xs" onClick={handleBackFromViewer}>
+                  ← Volver
+                </button>
+              </div>
+            ) : viewMode === "detail" ? (
+              <DetailView
+                images={images}
+                currentIndex={detailIndex}
+                platform={platform}
+                isFullscreen={isFullscreen}
+                backLabel={
+                  activeSeries && activeSeries.volumeCount > 1
+                    ? "← Capítulos"
+                    : "← Biblioteca"
+                }
+                volumeCoverImageId={activeVolume?.coverImageId ?? null}
+                seriesCoverImageId={activeSeries?.coverImageId ?? null}
+                onChangeIndex={setDetailIndex}
+                onBack={handleBackFromViewer}
+                onSetVolumeCover={handleSetVolumeCover}
+                onSetSeriesCover={handleSetSeriesCover}
+              />
+            ) : viewMode === "cascade" ? (
+              <CascadeView
+                images={images}
+                platform={platform}
+                isFullscreen={isFullscreen}
+                onOpenDetail={(idx) => {
+                  setDetailIndex(idx);
+                  setViewMode("detail");
+                }}
+              />
+            ) : (
+              <ThumbnailsView
+                images={images}
+                platform={platform}
+                volumeCoverImageId={activeVolume?.coverImageId ?? null}
+                seriesCoverImageId={activeSeries?.coverImageId ?? null}
+                onOpenDetail={(idx) => {
+                  setDetailIndex(idx);
+                  setViewMode("detail");
+                }}
+                onReorderDrop={handleReorderDrop}
+                onSetVolumeCover={handleSetVolumeCover}
+                onSetSeriesCover={handleSetSeriesCover}
+              />
+            )}
+          </>
+        )}
+      </main>
+
+      {isFullscreen && (
+        <button
+          className={`fullscreen-exit-btn ${showExitFullscreen ? "is-visible" : ""}`}
+          onClick={() => applyWindowFullscreen(false)}
+          aria-label="Salir de pantalla completa"
+          title="Salir de pantalla completa (Esc)"
+        >
+          × Salir
+        </button>
+      )}
 
       {showFileOps && activeVolume && (
         <FileOpsModal

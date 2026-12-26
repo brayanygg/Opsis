@@ -8,6 +8,30 @@ export interface LibraryDto {
   imageCount: number;
 }
 
+export interface LibraryItemDto {
+  seriesId: number;
+  displayName: string;
+  libraryId: number;
+  libraryName: string;
+  parentContext: string;
+  volumeCount: number;
+  totalImages: number;
+  effectiveCoverImageId: number | null;
+  coverImageId: number | null;
+  singleVolumeId: number | null;
+  isAutoGrouped: boolean;
+  groupingLocked: boolean;
+}
+
+export interface AppSettingsDto {
+  startupAutoScanLibraryId: number | null;
+}
+
+export type ScreenState =
+  | { screen: "library" }
+  | { screen: "series"; seriesId: number }
+  | { screen: "viewer"; seriesId: number; volumeId: number };
+
 export interface SeriesDto {
   id: number;
   libraryId: number;
@@ -68,6 +92,9 @@ export interface ScanProgressPayload {
     | string;
   scannedFiles: number;
   indexedFiles: number;
+  addedFolders: number;
+  addedImages: number;
+  updatedImages: number;
   skippedUnchanged: number;
   unsupportedOrCorrupt: number;
   removedFiles: number;
@@ -95,7 +122,7 @@ export interface CacheStatsDto {
   cacheDir: string;
 }
 
-export type ViewMode = "thumbnails" | "cascade" | "detail";
+export type ViewMode = "detail" | "cascade" | "thumbnails";
 
 export interface FileOpPlanRequest {
   volumeId: number;

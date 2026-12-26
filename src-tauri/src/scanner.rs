@@ -10,18 +10,42 @@ use crate::db::{auto_group_library_series_tx, now_ms, Database};
 use crate::metadata::{inspect_image_file, is_supported_scan_extension, lowercase_extension};
 use crate::models::{ScanProgressPayload, OpsisError};
 use crate::paths::{
-    basic_normalized_key, compute_parent_context, display_name_from_normalized, normalize_path_str,
+    basic_normalized_key, canonical_key, compute_parent_context, display_name_from_normalized,
+    normalize_path_str,
 };
 use crate::sequence::sort_and_score_names;
+
+struct ExistingImageStat {
+    id: i64,
+    library_id: i64,
+    size_bytes: i64,
+    mtime_ms: i64,
+    format_status: String,
+    is_under_root: bool,
+}
 
 struct DiscoveredFile {
     native_path: PathBuf,
     normalized_path: String,
+    canon_key: String,
     folder_norm: String,
+    folder_canon_key: String,
     file_name: String,
     extension: String,
     size_bytes: u64,
     mtime_ms: i64,
+}
+
+fn is_key_equal_or_under(root_key: &str, candidate_key: &str) -> bool {
+    if candidate_key == root_key {
+        return true;
+    }
+    if root_key.ends_with('/') {
+        return candidate_key.starts_with(root_key);
+    }
+    candidate_key
+        .strip_prefix(root_key)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Runs a manual incremental recursive scan for `root_path`.
@@ -47,6 +71,7 @@ where
     }
 
     let root_norm = normalize_path_str(root_path);
+    let root_key = canonical_key(&root_norm);
     let lib_name = display_name_from_normalized(&root_norm);
     let library_id = db.upsert_library(&lib_name, &root_norm)?;
 
@@ -56,6 +81,9 @@ where
         phase: "discovering".to_string(),
         scanned_files: 0,
         indexed_files: 0,
+        added_folders: 0,
+        added_images: 0,
+        updated_images: 0,
         skipped_unchanged: 0,
         unsupported_or_corrupt: 0,
         removed_files: 0,
@@ -66,7 +94,7 @@ where
     on_progress(progress.clone());
 
     let mut discovered: Vec<DiscoveredFile> = Vec::new();
-    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
 
     let walker = WalkDir::new(root_path)
         .follow_links(follow_symlinks)
@@ -112,7 +140,8 @@ where
             .unwrap_or(0);
 
         let normalized_path = normalize_path_str(path);
-        if !seen_paths.insert(normalized_path.clone()) {
+        let canon_key = canonical_key(&normalized_path);
+        if !seen_keys.insert(canon_key.clone()) {
             continue;
         }
 
@@ -120,12 +149,15 @@ where
             .parent()
             .map(normalize_path_str)
             .unwrap_or_else(|| root_norm.clone());
+        let folder_canon_key = canonical_key(&folder_norm);
         let file_name = entry.file_name().to_string_lossy().into_owned();
 
         discovered.push(DiscoveredFile {
             native_path: path.to_path_buf(),
             normalized_path,
+            canon_key,
             folder_norm,
+            folder_canon_key,
             file_name,
             extension: ext,
             size_bytes,
@@ -143,35 +175,60 @@ where
     progress.message = Some(format!("Indexando {} imágenes...", discovered.len()));
     on_progress(progress.clone());
 
-    // Snapshot existing file stats for incremental skip check.
-    let existing_stats: HashMap<String, (i64, i64, i64, String)> = db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT i.file_path, i.id, i.size_bytes, i.mtime_ms, i.format_status
-             FROM images i
-             JOIN volumes v ON v.id = i.volume_id
-             JOIN series s ON s.id = v.series_id
-             WHERE s.library_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![library_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                (
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
-                ),
-            ))
-        })?;
+    // Preload all existing volumes keyed by canonical path so overlapping libraries
+    // never duplicate volumes or lose manual cover/grouping state.
+    let mut folder_to_volume: HashMap<String, i64> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare("SELECT id, folder_path FROM volumes")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut map = HashMap::new();
         for row in rows {
-            let (fp, stats) = row?;
-            map.insert(fp, stats);
+            let (vid, fp) = row?;
+            map.insert(canonical_key(&fp), vid);
         }
         Ok(map)
     })?;
 
-    let mut folder_to_volume: HashMap<String, i64> = HashMap::new();
+    // Snapshot existing file stats for incremental skip & anti-duplicate checks
+    // across this library AND any overlapping volumes under `root_path`.
+    let existing_stats: HashMap<String, ExistingImageStat> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT i.file_path, i.id, s.library_id, i.size_bytes, i.mtime_ms, i.format_status
+             FROM images i
+             JOIN volumes v ON v.id = i.volume_id
+             JOIN series s ON s.id = v.series_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (fp, id, img_lib_id, size_bytes, mtime_ms, format_status) = row?;
+            let key = canonical_key(&fp);
+            let is_under_root = is_key_equal_or_under(&root_key, &key);
+            if img_lib_id == library_id || is_under_root {
+                map.insert(
+                    key,
+                    ExistingImageStat {
+                        id,
+                        library_id: img_lib_id,
+                        size_bytes,
+                        mtime_ms,
+                        format_status,
+                        is_under_root,
+                    },
+                );
+            }
+        }
+        Ok(map)
+    })?;
+
     let mut touched_volumes: HashSet<i64> = HashSet::new();
 
     for file in &discovered {
@@ -185,81 +242,136 @@ where
         progress.scanned_files += 1;
         progress.current_file = Some(file.file_name.clone());
 
-        let volume_id = if let Some(&vid) = folder_to_volume.get(&file.folder_norm) {
+        let volume_id = if let Some(&vid) = folder_to_volume.get(&file.folder_canon_key) {
             vid
         } else {
-            let vid = ensure_series_and_volume(db, library_id, &root_norm, &file.folder_norm)?;
-            folder_to_volume.insert(file.folder_norm.clone(), vid);
+            let (vid, created) =
+                ensure_series_and_volume(db, library_id, &root_norm, &file.folder_norm)?;
+            folder_to_volume.insert(file.folder_canon_key.clone(), vid);
+            if created {
+                progress.added_folders += 1;
+            }
             vid
         };
         touched_volumes.insert(volume_id);
 
-        if let Some((_, prev_size, prev_mtime, prev_status)) =
-            existing_stats.get(&file.normalized_path)
-        {
-            if *prev_size == file.size_bytes as i64 && *prev_mtime == file.mtime_ms {
+        if let Some(prev) = existing_stats.get(&file.canon_key) {
+            if prev.size_bytes == file.size_bytes as i64 && prev.mtime_ms == file.mtime_ms {
                 progress.skipped_unchanged += 1;
-                if prev_status != "ok" {
+                if prev.format_status != "ok" {
                     progress.unsupported_or_corrupt += 1;
                 }
-                if progress.scanned_files % 25 == 0 || progress.scanned_files == progress.total_discovered {
+                if progress.scanned_files % 25 == 0
+                    || progress.scanned_files == progress.total_discovered
+                {
                     on_progress(progress.clone());
                 }
                 continue;
             }
+
+            let meta = inspect_image_file(
+                &file.native_path,
+                &file.extension,
+                file.size_bytes,
+                file.mtime_ms,
+            );
+            if meta.format_status != "ok" {
+                progress.unsupported_or_corrupt += 1;
+            }
+            let sort_key = basic_normalized_key(&file.file_name);
+
+            // Update existing row by ID to preserve custom_order and cover_image_id references.
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE images SET
+                        volume_id = ?1,
+                        file_name = ?2,
+                        extension = ?3,
+                        size_bytes = ?4,
+                        mtime_ms = ?5,
+                        width = ?6,
+                        height = ?7,
+                        exif_orientation = ?8,
+                        natural_sort_key = ?9,
+                        content_fingerprint = ?10,
+                        thumb_cache_key = ?10,
+                        format_status = ?11
+                     WHERE id = ?12",
+                    params![
+                        volume_id,
+                        file.file_name,
+                        meta.extension,
+                        meta.size_bytes,
+                        meta.mtime_ms,
+                        meta.width,
+                        meta.height,
+                        meta.exif_orientation,
+                        sort_key,
+                        meta.content_fingerprint,
+                        meta.format_status,
+                        prev.id,
+                    ],
+                )?;
+                Ok(())
+            })?;
+
+            progress.updated_images += 1;
+            progress.indexed_files += 1;
+        } else {
+            let meta = inspect_image_file(
+                &file.native_path,
+                &file.extension,
+                file.size_bytes,
+                file.mtime_ms,
+            );
+            if meta.format_status != "ok" {
+                progress.unsupported_or_corrupt += 1;
+            }
+            let sort_key = basic_normalized_key(&file.file_name);
+
+            db.with_conn(|conn| {
+                // Preserve custom_order on conflict.
+                conn.execute(
+                    "INSERT INTO images (
+                        volume_id, file_path, file_name, extension, size_bytes, mtime_ms,
+                        width, height, exif_orientation, natural_sort_key, sort_index,
+                        content_fingerprint, thumb_cache_key, format_status
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?11, ?12)
+                    ON CONFLICT(file_path) DO UPDATE SET
+                        volume_id = excluded.volume_id,
+                        file_name = excluded.file_name,
+                        extension = excluded.extension,
+                        size_bytes = excluded.size_bytes,
+                        mtime_ms = excluded.mtime_ms,
+                        width = excluded.width,
+                        height = excluded.height,
+                        exif_orientation = excluded.exif_orientation,
+                        natural_sort_key = excluded.natural_sort_key,
+                        content_fingerprint = excluded.content_fingerprint,
+                        thumb_cache_key = excluded.thumb_cache_key,
+                        format_status = excluded.format_status",
+                    params![
+                        volume_id,
+                        file.normalized_path,
+                        file.file_name,
+                        meta.extension,
+                        meta.size_bytes,
+                        meta.mtime_ms,
+                        meta.width,
+                        meta.height,
+                        meta.exif_orientation,
+                        sort_key,
+                        meta.content_fingerprint,
+                        meta.format_status,
+                    ],
+                )?;
+                Ok(())
+            })?;
+
+            progress.added_images += 1;
+            progress.indexed_files += 1;
         }
 
-        let meta = inspect_image_file(
-            &file.native_path,
-            &file.extension,
-            file.size_bytes,
-            file.mtime_ms,
-        );
-        if meta.format_status != "ok" {
-            progress.unsupported_or_corrupt += 1;
-        }
-        let sort_key = basic_normalized_key(&file.file_name);
-
-        db.with_conn(|conn| {
-            // Preserve custom_order on re-scan/update!
-            conn.execute(
-                "INSERT INTO images (
-                    volume_id, file_path, file_name, extension, size_bytes, mtime_ms,
-                    width, height, exif_orientation, natural_sort_key, sort_index,
-                    content_fingerprint, thumb_cache_key, format_status
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?11, ?12)
-                ON CONFLICT(file_path) DO UPDATE SET
-                    volume_id = excluded.volume_id,
-                    file_name = excluded.file_name,
-                    extension = excluded.extension,
-                    size_bytes = excluded.size_bytes,
-                    mtime_ms = excluded.mtime_ms,
-                    width = excluded.width,
-                    height = excluded.height,
-                    exif_orientation = excluded.exif_orientation,
-                    natural_sort_key = excluded.natural_sort_key,
-                    content_fingerprint = excluded.content_fingerprint,
-                    thumb_cache_key = excluded.thumb_cache_key,
-                    format_status = excluded.format_status",
-                params![
-                    volume_id,
-                    file.normalized_path,
-                    file.file_name,
-                    meta.extension,
-                    meta.size_bytes,
-                    meta.mtime_ms,
-                    meta.width,
-                    meta.height,
-                    meta.exif_orientation,
-                    sort_key,
-                    meta.content_fingerprint,
-                    meta.format_status,
-                ],
-            )?;
-            Ok(())
-        })?;
-
-        progress.indexed_files += 1;
         if progress.scanned_files % 20 == 0 || progress.scanned_files == progress.total_discovered {
             on_progress(progress.clone());
         }
@@ -275,17 +387,19 @@ where
         let tx = conn.transaction()?;
         let mut removed_count = 0usize;
 
-        for (existing_path, (image_id, _, _, _)) in &existing_stats {
-            if !seen_paths.contains(existing_path) {
+        for (existing_key, stat) in &existing_stats {
+            if (stat.library_id == library_id || stat.is_under_root)
+                && !seen_keys.contains(existing_key)
+            {
                 tx.execute(
                     "UPDATE volumes SET cover_image_id = NULL WHERE cover_image_id = ?1",
-                    params![image_id],
+                    params![stat.id],
                 )?;
                 tx.execute(
                     "UPDATE series SET cover_image_id = NULL WHERE cover_image_id = ?1",
-                    params![image_id],
+                    params![stat.id],
                 )?;
-                tx.execute("DELETE FROM images WHERE id = ?1", params![image_id])?;
+                tx.execute("DELETE FROM images WHERE id = ?1", params![stat.id])?;
                 removed_count += 1;
             }
         }
@@ -308,16 +422,19 @@ where
             params![library_id],
         )?;
 
-        // Recompute sort_index (Phase 1 basic order) and file_count for all volumes in library.
-        let volume_ids: Vec<i64> = {
+        // Recompute sort_index and file_count for all volumes in library + touched overlapping volumes.
+        let mut volume_ids: HashSet<i64> = touched_volumes.clone();
+        {
             let mut stmt = tx.prepare(
                 "SELECT v.id FROM volumes v
                  JOIN series s ON s.id = v.series_id
                  WHERE s.library_id = ?1",
             )?;
-            let rows = stmt.query_map(params![library_id], |r| r.get(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
+            let rows = stmt.query_map(params![library_id], |r| r.get::<_, i64>(0))?;
+            for row in rows {
+                volume_ids.insert(row?);
+            }
+        }
 
         for vid in volume_ids {
             let rows: Vec<(i64, String)> = {
@@ -327,6 +444,9 @@ where
                 let iter = stmt.query_map(params![vid], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 iter.collect::<Result<Vec<_>, _>>()?
             };
+            if rows.is_empty() {
+                continue;
+            }
             let names: Vec<String> = rows.iter().map(|(_, n)| n.clone()).collect();
             let (sorted, confidence) = sort_and_score_names(&names);
             for (sort_idx, (orig_idx, parsed)) in sorted.iter().enumerate() {
@@ -357,23 +477,39 @@ where
 
     progress.removed_files = removed;
     progress.phase = "completed".to_string();
+    let mut extras = Vec::new();
+    if progress.updated_images > 0 {
+        extras.push(format!("{} actualizadas", progress.updated_images));
+    }
+    if progress.removed_files > 0 {
+        extras.push(format!("{} eliminadas", progress.removed_files));
+    }
+    let extra_suffix = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", extras.join(", "))
+    };
     progress.message = Some(format!(
-        "Escaneo completado: {} nuevas/actualizadas, {} sin cambios, {} eliminadas.",
-        progress.indexed_files, progress.skipped_unchanged, progress.removed_files
+        "Escaneo completado: {} carpetas nuevas, {} imágenes nuevas, {} ya existentes (omitidas){}.",
+        progress.added_folders,
+        progress.added_images,
+        progress.skipped_unchanged,
+        extra_suffix
     ));
     on_progress(progress.clone());
 
     Ok(progress)
 }
 
-/// Ensures a `volume` (and its default 1:1 `series` in Phase 1) exists for `folder_norm`.
+/// Ensures a `volume` (and its default 1:1 `series`) exists for `folder_norm`.
+/// Returns `(volume_id, created_new_volume)`.
 /// Preserves existing manual series grouping or `is_auto_grouped` flags if the volume already exists.
 fn ensure_series_and_volume(
     db: &Database,
     library_id: i64,
     root_norm: &str,
     folder_norm: &str,
-) -> Result<i64, OpsisError> {
+) -> Result<(i64, bool), OpsisError> {
     let folder_name = display_name_from_normalized(folder_norm);
     let parent_context = compute_parent_context(root_norm, folder_norm);
     let normalized_key = basic_normalized_key(&folder_name);
@@ -387,7 +523,7 @@ fn ensure_series_and_volume(
             )
             .optional()?
         {
-            return Ok(existing_vid);
+            return Ok((existing_vid, false));
         }
 
         let series_id = if let Some(sid) = conn
@@ -425,7 +561,7 @@ fn ensure_series_and_volume(
             ) VALUES (?1, ?2, ?3, 0, 0.0, 0)",
             params![series_id, folder_norm, folder_name],
         )?;
-        Ok(conn.last_insert_rowid())
+        Ok((conn.last_insert_rowid(), true))
     })
 }
 
@@ -593,5 +729,66 @@ mod tests {
         db.merge_series(playa.id, &[new_sid]).unwrap();
         let playa_vols_merged = db.list_volumes(playa.id).unwrap();
         assert_eq!(playa_vols_merged.len(), 2);
+    }
+
+    #[test]
+    fn bulk_scan_prevents_duplicates_across_rescans_and_overlapping_roots() {
+        let tmp = TempDir::new().unwrap();
+        let child_a = tmp.path().join("Alpha");
+        let child_b = tmp.path().join("Beta");
+        fs::create_dir_all(&child_a).unwrap();
+        fs::create_dir_all(&child_b).unwrap();
+        fs::write(child_a.join("01.png"), tiny_png()).unwrap();
+        fs::write(child_a.join("02.png"), tiny_png()).unwrap();
+        fs::write(child_b.join("01.png"), tiny_png()).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // First import only child_a as its own library.
+        let r_child = scan_library(&db, &child_a, &cancel, false, |_| {}).unwrap();
+        assert_eq!(r_child.added_folders, 1);
+        assert_eq!(r_child.added_images, 2);
+        assert_eq!(r_child.skipped_unchanged, 0);
+
+        // Lock a manual custom_order and cover on child_a.
+        let items_before = db.list_library_items().unwrap();
+        let vol_a = items_before[0].single_volume_id.unwrap();
+        let imgs_a = db.list_images(vol_a).unwrap();
+        db.reorder_images(vol_a, &[imgs_a[1].id, imgs_a[0].id]).unwrap();
+        db.set_volume_cover(vol_a, Some(imgs_a[1].id)).unwrap();
+
+        // Now bulk-import the parent root containing child_a (existing) and child_b (new).
+        let r_parent = scan_library(&db, tmp.path(), &cancel, false, |_| {}).unwrap();
+        assert_eq!(r_parent.added_folders, 1); // only Beta
+        assert_eq!(r_parent.added_images, 1); // only Beta/01.png
+        assert_eq!(r_parent.skipped_unchanged, 2); // Alpha/01.png + Alpha/02.png skipped
+
+        let items_after = db.list_library_items().unwrap();
+        assert_eq!(items_after.len(), 2); // Alpha + Beta, no duplicates
+
+        // Re-scan parent immediately: 0 new folders, 0 new images.
+        let r_repeat = scan_library(&db, tmp.path(), &cancel, false, |_| {}).unwrap();
+        assert_eq!(r_repeat.added_folders, 0);
+        assert_eq!(r_repeat.added_images, 0);
+        assert_eq!(r_repeat.updated_images, 0);
+        assert_eq!(r_repeat.skipped_unchanged, 3);
+
+        // Alpha's manual order and cover remain intact.
+        let imgs_a_after = db.list_images(vol_a).unwrap();
+        assert_eq!(imgs_a_after[0].id, imgs_a[1].id);
+        assert_eq!(imgs_a_after[0].custom_order, Some(0));
+
+        // Add 1 new subfolder and 3 new images in Beta, re-scan.
+        let child_c = tmp.path().join("Gamma");
+        fs::create_dir_all(&child_c).unwrap();
+        fs::write(child_c.join("01.png"), tiny_png()).unwrap();
+        fs::write(child_b.join("02.png"), tiny_png()).unwrap();
+        fs::write(child_b.join("03.png"), tiny_png()).unwrap();
+
+        let r_delta = scan_library(&db, tmp.path(), &cancel, false, |_| {}).unwrap();
+        assert_eq!(r_delta.added_folders, 1);
+        assert_eq!(r_delta.added_images, 3);
+        assert_eq!(r_delta.skipped_unchanged, 3);
     }
 }

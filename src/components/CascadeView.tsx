@@ -7,6 +7,7 @@ import type { ImageDto } from "../types";
 interface CascadeViewProps {
   images: ImageDto[];
   platform?: string;
+  isFullscreen?: boolean;
   onOpenDetail: (index: number) => void;
 }
 
@@ -75,7 +76,12 @@ function CascadeItem({
   );
 }
 
-export function CascadeView({ images, platform, onOpenDetail }: CascadeViewProps) {
+export function CascadeView({
+  images,
+  platform,
+  isFullscreen = false,
+  onOpenDetail,
+}: CascadeViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(900);
   const [useDisplayRes, setUseDisplayRes] = useState(true);
@@ -212,7 +218,7 @@ export function CascadeView({ images, platform, onOpenDetail }: CascadeViewProps
         </div>
       </div>
 
-      {images.length > 0 && (
+      {images.length > 0 && !isFullscreen && (
         <div className="cascade-hud">
           <span>
             {currentVisibleIndex} / {images.length}

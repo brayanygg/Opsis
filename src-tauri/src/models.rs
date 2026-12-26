@@ -39,6 +39,29 @@ pub struct LibraryDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LibraryItemDto {
+    pub series_id: i64,
+    pub display_name: String,
+    pub library_id: i64,
+    pub library_name: String,
+    pub parent_context: String,
+    pub volume_count: i64,
+    pub total_images: i64,
+    pub effective_cover_image_id: Option<i64>,
+    pub cover_image_id: Option<i64>,
+    pub single_volume_id: Option<i64>,
+    pub is_auto_grouped: bool,
+    pub grouping_locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettingsDto {
+    pub startup_auto_scan_library_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SeriesDto {
     pub id: i64,
     pub library_id: i64,
@@ -98,6 +121,9 @@ pub struct ScanProgressPayload {
     pub phase: String, // "discovering" | "indexing" | "pruning" | "completed" | "cancelled" | "error"
     pub scanned_files: usize,
     pub indexed_files: usize,
+    pub added_folders: usize,
+    pub added_images: usize,
+    pub updated_images: usize,
     pub skipped_unchanged: usize,
     pub unsupported_or_corrupt: usize,
     pub removed_files: usize,

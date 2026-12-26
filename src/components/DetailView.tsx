@@ -6,10 +6,12 @@ interface DetailViewProps {
   images: ImageDto[];
   currentIndex: number;
   platform?: string;
+  isFullscreen?: boolean;
+  backLabel?: string;
   volumeCoverImageId: number | null;
   seriesCoverImageId: number | null;
   onChangeIndex: (index: number) => void;
-  onBackToGrid: () => void;
+  onBack: () => void;
   onSetVolumeCover: (imageId: number | null) => void;
   onSetSeriesCover: (imageId: number | null) => void;
 }
@@ -18,10 +20,12 @@ export function DetailView({
   images,
   currentIndex,
   platform,
+  isFullscreen = false,
+  backLabel = "← Volver",
   volumeCoverImageId,
   seriesCoverImageId,
   onChangeIndex,
-  onBackToGrid,
+  onBack,
   onSetVolumeCover,
   onSetSeriesCover,
 }: DetailViewProps) {
@@ -36,7 +40,7 @@ export function DetailView({
     if (safeIndex < images.length - 1) onChangeIndex(safeIndex + 1);
   };
 
-  // Keyboard navigation (arrows, Home, End, Escape).
+  // Keyboard navigation (arrows, Home, End). Escape is handled globally in App.tsx for priority.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
@@ -54,14 +58,11 @@ export function DetailView({
       } else if (e.key === "End") {
         e.preventDefault();
         onChangeIndex(images.length - 1);
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        onBackToGrid();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [safeIndex, images.length, onChangeIndex, onBackToGrid]);
+  }, [safeIndex, images.length, onChangeIndex]);
 
   // Prefetch n-1 and n+1, cancelling stale preloads when navigating rapidly.
   useEffect(() => {
@@ -94,42 +95,44 @@ export function DetailView({
   const isSeriesCover = seriesCoverImageId === current.id;
 
   return (
-    <div className="detail-view">
-      <div className="detail-toolbar">
-        <div className="detail-info">
-          <button className="btn btn-xs" onClick={onBackToGrid}>
-            ← Volver
-          </button>
-          <strong className="detail-name" title={current.fileName}>
-            {current.fileName}
-          </strong>
-          <span className="detail-meta">
-            {safeIndex + 1} / {images.length} ·{" "}
-            {current.width && current.height
-              ? `${current.width}×${current.height}`
-              : "—"}{" "}
-            · {formatBytes(current.sizeBytes)}
-            {current.exifOrientation !== 1
-              ? ` · EXIF ${current.exifOrientation}`
-              : ""}
-          </span>
-        </div>
+    <div className={`detail-view ${isFullscreen ? "is-fullscreen" : ""}`}>
+      {!isFullscreen && (
+        <div className="detail-toolbar">
+          <div className="detail-info">
+            <button className="btn btn-xs" onClick={onBack}>
+              {backLabel}
+            </button>
+            <strong className="detail-name" title={current.fileName}>
+              {current.fileName}
+            </strong>
+            <span className="detail-meta">
+              {safeIndex + 1} / {images.length} ·{" "}
+              {current.width && current.height
+                ? `${current.width}×${current.height}`
+                : "—"}{" "}
+              · {formatBytes(current.sizeBytes)}
+              {current.exifOrientation !== 1
+                ? ` · EXIF ${current.exifOrientation}`
+                : ""}
+            </span>
+          </div>
 
-        <div className="detail-actions">
-          <button
-            className={`btn btn-xs ${isVolCover ? "btn-primary" : ""}`}
-            onClick={() => onSetVolumeCover(isVolCover ? null : current.id)}
-          >
-            {isVolCover ? "★ Portada de carpeta (quitar)" : "Usar como portada de carpeta"}
-          </button>
-          <button
-            className={`btn btn-xs ${isSeriesCover ? "btn-primary" : ""}`}
-            onClick={() => onSetSeriesCover(isSeriesCover ? null : current.id)}
-          >
-            {isSeriesCover ? "★ Portada de serie (quitar)" : "Usar como portada de serie"}
-          </button>
+          <div className="detail-actions">
+            <button
+              className={`btn btn-xs ${isVolCover ? "btn-primary" : ""}`}
+              onClick={() => onSetVolumeCover(isVolCover ? null : current.id)}
+            >
+              {isVolCover ? "★ Portada de carpeta (quitar)" : "Usar como portada de carpeta"}
+            </button>
+            <button
+              className={`btn btn-xs ${isSeriesCover ? "btn-primary" : ""}`}
+              onClick={() => onSetSeriesCover(isSeriesCover ? null : current.id)}
+            >
+              {isSeriesCover ? "★ Portada de serie (quitar)" : "Usar como portada de serie"}
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="detail-stage">
         <button

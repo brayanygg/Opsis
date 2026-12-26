@@ -5,7 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::models::{ImageDto, LibraryDto, SeriesDto, OpsisError, VolumeDto};
+use crate::models::{
+    AppSettingsDto, ImageDto, LibraryDto, LibraryItemDto, OpsisError, SeriesDto, VolumeDto,
+};
+use crate::paths::canonical_key;
 use crate::sequence::{fold_ascii_lower, parse_folder_sequence};
 use crate::thumbnails::ThumbJob;
 
@@ -131,6 +134,11 @@ impl Database {
                 FOREIGN KEY (batch_id) REFERENCES operation_batches(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_series_library_key
                 ON series(library_id, parent_context, normalized_key);
 
@@ -178,7 +186,33 @@ impl Database {
     }
 
     pub fn upsert_library(&self, name: &str, root_path: &str) -> Result<i64, OpsisError> {
+        let target_key = canonical_key(root_path);
         self.with_conn(|conn| {
+            // Reuse an existing library if its canonical key matches (handles Windows case differences).
+            let existing: Option<(i64, String)> = {
+                let mut stmt = conn.prepare("SELECT id, root_path FROM libraries")?;
+                let mut found = None;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, existing_path) = row?;
+                    if canonical_key(&existing_path) == target_key {
+                        found = Some((id, existing_path));
+                        break;
+                    }
+                }
+                found
+            };
+
+            if let Some((id, _)) = existing {
+                conn.execute(
+                    "UPDATE libraries SET name = ?1 WHERE id = ?2",
+                    params![name, id],
+                )?;
+                return Ok(id);
+            }
+
             conn.execute(
                 "INSERT INTO libraries (name, root_path) VALUES (?1, ?2)
                  ON CONFLICT(root_path) DO UPDATE SET name = excluded.name",
@@ -190,6 +224,125 @@ impl Database {
                 |row| row.get(0),
             )?;
             Ok(id)
+        })
+    }
+
+    pub fn get_app_settings(&self) -> Result<AppSettingsDto, OpsisError> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key = 'startup_auto_scan_library_id'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let startup_auto_scan_library_id = match raw.and_then(|v| v.trim().parse::<i64>().ok()) {
+                Some(id) => {
+                    let exists: Option<i64> = conn
+                        .query_row(
+                            "SELECT id FROM libraries WHERE id = ?1",
+                            params![id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    exists
+                }
+                None => None,
+            };
+            Ok(AppSettingsDto {
+                startup_auto_scan_library_id,
+            })
+        })
+    }
+
+    pub fn set_startup_auto_scan_root(&self, library_id: Option<i64>) -> Result<(), OpsisError> {
+        self.with_conn(|conn| {
+            match library_id {
+                Some(id) => {
+                    let exists: Option<i64> = conn
+                        .query_row(
+                            "SELECT id FROM libraries WHERE id = ?1",
+                            params![id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if exists.is_none() {
+                        return Err(OpsisError::InvalidPath(
+                            "La biblioteca seleccionada para auto-escaneo no existe".into(),
+                        ));
+                    }
+                    conn.execute(
+                        "INSERT INTO app_settings (key, value) VALUES ('startup_auto_scan_library_id', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![id.to_string()],
+                    )?;
+                }
+                None => {
+                    conn.execute(
+                        "DELETE FROM app_settings WHERE key = 'startup_auto_scan_library_id'",
+                        [],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Returns all series/folders across all libraries in a single SQL query for the Library home screen.
+    pub fn list_library_items(&self) -> Result<Vec<LibraryItemDto>, OpsisError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT s.id,
+                        s.display_name,
+                        s.library_id,
+                        l.name,
+                        s.parent_context,
+                        (SELECT COUNT(*) FROM volumes v WHERE v.series_id = s.id) AS volume_count,
+                        (SELECT COUNT(*) FROM images i
+                           JOIN volumes v ON v.id = i.volume_id
+                          WHERE v.series_id = s.id) AS total_images,
+                        COALESCE(
+                            (SELECT i.id FROM images i
+                               JOIN volumes v ON v.id = i.volume_id
+                              WHERE i.id = s.cover_image_id AND v.series_id = s.id
+                              LIMIT 1),
+                            (SELECT i.id FROM images i
+                               JOIN volumes v ON v.id = i.volume_id
+                              WHERE v.series_id = s.id
+                              ORDER BY v.order_index ASC, COALESCE(i.custom_order, i.sort_index) ASC, i.id ASC
+                              LIMIT 1)
+                        ) AS effective_cover_image_id,
+                        s.cover_image_id,
+                        CASE
+                            WHEN (SELECT COUNT(*) FROM volumes v WHERE v.series_id = s.id) = 1
+                            THEN (SELECT v.id FROM volumes v WHERE v.series_id = s.id LIMIT 1)
+                            ELSE NULL
+                        END AS single_volume_id,
+                        s.is_auto_grouped,
+                        s.grouping_locked
+                 FROM series s
+                 JOIN libraries l ON l.id = s.library_id
+                 ORDER BY s.display_name COLLATE NOCASE ASC, s.id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(LibraryItemDto {
+                        series_id: row.get(0)?,
+                        display_name: row.get(1)?,
+                        library_id: row.get(2)?,
+                        library_name: row.get(3)?,
+                        parent_context: row.get(4)?,
+                        volume_count: row.get(5)?,
+                        total_images: row.get(6)?,
+                        effective_cover_image_id: row.get(7)?,
+                        cover_image_id: row.get(8)?,
+                        single_volume_id: row.get(9)?,
+                        is_auto_grouped: row.get::<_, i64>(10)? != 0,
+                        grouping_locked: row.get::<_, i64>(11)? != 0,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
         })
     }
 
@@ -238,6 +391,11 @@ impl Database {
 
     pub fn remove_library(&self, library_id: i64) -> Result<(), OpsisError> {
         self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM app_settings
+                 WHERE key = 'startup_auto_scan_library_id' AND value = ?1",
+                params![library_id.to_string()],
+            )?;
             conn.execute("DELETE FROM libraries WHERE id = ?1", params![library_id])?;
             Ok(())
         })
@@ -905,5 +1063,80 @@ mod tests {
         .unwrap();
         let vols = db.list_volumes(series_id).unwrap();
         assert_eq!(vols[0].effective_cover_image_id, Some(img1));
+    }
+
+    #[test]
+    fn manages_app_settings_and_library_items_query() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(
+            db.get_app_settings().unwrap().startup_auto_scan_library_id,
+            None
+        );
+
+        let lib_id = db.upsert_library("Colección", "/coleccion").unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO series (library_id, display_name, normalized_key, parent_context, created_at)
+                 VALUES (?1, 'Manga A', 'manga a', '', 0)",
+                params![lib_id],
+            )?;
+            let s1 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO volumes (series_id, folder_path, folder_name, order_index, file_count)
+                 VALUES (?1, '/coleccion/Manga A/Cap 1', 'Cap 1', 0, 1),
+                        (?1, '/coleccion/Manga A/Cap 2', 'Cap 2', 1, 1)",
+                params![s1],
+            )?;
+            let v1: i64 = conn.query_row(
+                "SELECT id FROM volumes WHERE folder_path = '/coleccion/Manga A/Cap 1'",
+                [],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "INSERT INTO images (volume_id, file_path, file_name, extension, size_bytes, mtime_ms,
+                    natural_sort_key, sort_index, content_fingerprint, thumb_cache_key, format_status)
+                 VALUES (?1, '/coleccion/Manga A/Cap 1/01.png', '01.png', 'png', 10, 1, '01.png', 0, 'f1', 'f1', 'ok')",
+                params![v1],
+            )?;
+
+            conn.execute(
+                "INSERT INTO series (library_id, display_name, normalized_key, parent_context, created_at)
+                 VALUES (?1, 'Album Solo', 'album solo', '', 0)",
+                params![lib_id],
+            )?;
+            let s2 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO volumes (series_id, folder_path, folder_name, order_index, file_count)
+                 VALUES (?1, '/coleccion/Album Solo', 'Album Solo', 0, 0)",
+                params![s2],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let items = db.list_library_items().unwrap();
+        assert_eq!(items.len(), 2);
+        let manga = items.iter().find(|i| i.display_name == "Manga A").unwrap();
+        assert_eq!(manga.volume_count, 2);
+        assert_eq!(manga.total_images, 1);
+        assert_eq!(manga.single_volume_id, None);
+        assert!(manga.effective_cover_image_id.is_some());
+
+        let album = items.iter().find(|i| i.display_name == "Album Solo").unwrap();
+        assert_eq!(album.volume_count, 1);
+        assert!(album.single_volume_id.is_some());
+
+        assert!(db.set_startup_auto_scan_root(Some(999_999)).is_err());
+        db.set_startup_auto_scan_root(Some(lib_id)).unwrap();
+        assert_eq!(
+            db.get_app_settings().unwrap().startup_auto_scan_library_id,
+            Some(lib_id)
+        );
+
+        db.remove_library(lib_id).unwrap();
+        assert_eq!(
+            db.get_app_settings().unwrap().startup_auto_scan_library_id,
+            None
+        );
     }
 }

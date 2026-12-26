@@ -20,7 +20,8 @@ use crate::file_ops::{
     BatchSummaryDto, FileOpPlanDto, FileOpPlanRequest,
 };
 use crate::models::{
-    AppInfoDto, ImageDto, LibraryDto, ScanProgressPayload, ScanStatusDto, SeriesDto, VolumeDto,
+    AppInfoDto, AppSettingsDto, ImageDto, LibraryDto, LibraryItemDto, ScanProgressPayload,
+    ScanStatusDto, SeriesDto, VolumeDto,
 };
 use crate::paths::to_native_path;
 use crate::thumbnails::{
@@ -51,6 +52,27 @@ fn get_app_info(state: State<'_, AppState>) -> AppInfoDto {
 #[tauri::command]
 fn list_libraries(state: State<'_, AppState>) -> Result<Vec<LibraryDto>, String> {
     state.db.list_libraries().map_err(Into::into)
+}
+
+#[tauri::command]
+fn list_library_items(state: State<'_, AppState>) -> Result<Vec<LibraryItemDto>, String> {
+    state.db.list_library_items().map_err(Into::into)
+}
+
+#[tauri::command]
+fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettingsDto, String> {
+    state.db.get_app_settings().map_err(Into::into)
+}
+
+#[tauri::command]
+fn set_startup_auto_scan_root(
+    state: State<'_, AppState>,
+    library_id: Option<i64>,
+) -> Result<(), String> {
+    state
+        .db
+        .set_startup_auto_scan_root(library_id)
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -263,6 +285,9 @@ fn start_scan(
                 phase: "error".to_string(),
                 scanned_files: 0,
                 indexed_files: 0,
+                added_folders: 0,
+                added_images: 0,
+                updated_images: 0,
                 skipped_unchanged: 0,
                 unsupported_or_corrupt: 0,
                 removed_files: 0,
@@ -346,6 +371,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             list_libraries,
+            list_library_items,
+            get_app_settings,
+            set_startup_auto_scan_root,
             remove_library,
             list_series,
             list_volumes,
