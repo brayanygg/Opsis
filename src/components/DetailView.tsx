@@ -10,6 +10,10 @@ interface DetailViewProps {
   backLabel?: string;
   volumeCoverImageId: number | null;
   seriesCoverImageId: number | null;
+  prevVolumeName?: string | null;
+  onPrevVolume?: () => void;
+  nextVolumeName?: string | null;
+  onNextVolume?: () => void;
   onChangeIndex: (index: number) => void;
   onBack: () => void;
   onSetVolumeCover: (imageId: number | null) => void;
@@ -24,6 +28,10 @@ export function DetailView({
   backLabel = "← Volver",
   volumeCoverImageId,
   seriesCoverImageId,
+  prevVolumeName = null,
+  onPrevVolume,
+  nextVolumeName = null,
+  onNextVolume,
   onChangeIndex,
   onBack,
   onSetVolumeCover,
@@ -32,12 +40,24 @@ export function DetailView({
   const safeIndex = Math.max(0, Math.min(currentIndex, images.length - 1));
   const current = images[safeIndex];
   const prefetchRefs = useRef<HTMLImageElement[]>([]);
+  const isFirstPage = safeIndex <= 0;
+  const isLastPage = safeIndex >= images.length - 1;
+  const canGoPrevVolume = isFirstPage && prevVolumeName !== null && Boolean(onPrevVolume);
+  const canGoNextVolume = isLastPage && nextVolumeName !== null && Boolean(onNextVolume);
 
   const goPrev = () => {
-    if (safeIndex > 0) onChangeIndex(safeIndex - 1);
+    if (safeIndex > 0) {
+      onChangeIndex(safeIndex - 1);
+    } else if (canGoPrevVolume && onPrevVolume) {
+      onPrevVolume();
+    }
   };
   const goNext = () => {
-    if (safeIndex < images.length - 1) onChangeIndex(safeIndex + 1);
+    if (safeIndex < images.length - 1) {
+      onChangeIndex(safeIndex + 1);
+    } else if (canGoNextVolume && onNextVolume) {
+      onNextVolume();
+    }
   };
 
   // Keyboard navigation (arrows, Home, End). Escape is handled globally in App.tsx for priority.
@@ -48,10 +68,18 @@ export function DetailView({
       }
       if (e.key === "ArrowLeft") {
         e.preventDefault();
-        if (safeIndex > 0) onChangeIndex(safeIndex - 1);
+        if (safeIndex > 0) {
+          onChangeIndex(safeIndex - 1);
+        } else if (canGoPrevVolume && onPrevVolume) {
+          onPrevVolume();
+        }
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        if (safeIndex < images.length - 1) onChangeIndex(safeIndex + 1);
+        if (safeIndex < images.length - 1) {
+          onChangeIndex(safeIndex + 1);
+        } else if (canGoNextVolume && onNextVolume) {
+          onNextVolume();
+        }
       } else if (e.key === "Home") {
         e.preventDefault();
         onChangeIndex(0);
@@ -62,7 +90,15 @@ export function DetailView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [safeIndex, images.length, onChangeIndex]);
+  }, [
+    safeIndex,
+    images.length,
+    canGoPrevVolume,
+    onPrevVolume,
+    canGoNextVolume,
+    onNextVolume,
+    onChangeIndex,
+  ]);
 
   // Prefetch n-1 and n+1, cancelling stale preloads when navigating rapidly.
   useEffect(() => {
@@ -135,15 +171,27 @@ export function DetailView({
       )}
 
       <div className="detail-stage">
-        <button
-          className="nav-arrow nav-arrow-left"
-          onClick={goPrev}
-          disabled={safeIndex <= 0}
-          aria-label="Imagen anterior"
-          title="Anterior (←)"
-        >
-          ‹
-        </button>
+        {canGoPrevVolume ? (
+          <button
+            className="nav-chapter-btn nav-prev-chapter"
+            onClick={onPrevVolume}
+            aria-label={`Ir al capítulo anterior: ${prevVolumeName}`}
+            title={`Ir a ${prevVolumeName} (←)`}
+          >
+            <span className="nav-next-chapter-label">← Capítulo anterior</span>
+            <span className="nav-next-chapter-sub">{prevVolumeName}</span>
+          </button>
+        ) : (
+          <button
+            className="nav-arrow nav-arrow-left"
+            onClick={goPrev}
+            disabled={isFirstPage}
+            aria-label="Imagen anterior"
+            title="Anterior (←)"
+          >
+            ‹
+          </button>
+        )}
 
         <img
           key={current.id}
@@ -153,15 +201,27 @@ export function DetailView({
           decoding="async"
         />
 
-        <button
-          className="nav-arrow nav-arrow-right"
-          onClick={goNext}
-          disabled={safeIndex >= images.length - 1}
-          aria-label="Imagen siguiente"
-          title="Siguiente (→)"
-        >
-          ›
-        </button>
+        {canGoNextVolume ? (
+          <button
+            className="nav-chapter-btn nav-next-chapter"
+            onClick={onNextVolume}
+            aria-label={`Ir al capítulo siguiente: ${nextVolumeName}`}
+            title={`Ir a ${nextVolumeName} (→)`}
+          >
+            <span className="nav-next-chapter-label">Capítulo siguiente →</span>
+            <span className="nav-next-chapter-sub">{nextVolumeName}</span>
+          </button>
+        ) : (
+          <button
+            className="nav-arrow nav-arrow-right"
+            onClick={goNext}
+            disabled={isLastPage}
+            aria-label="Imagen siguiente"
+            title="Siguiente (→)"
+          >
+            ›
+          </button>
+        )}
       </div>
     </div>
   );

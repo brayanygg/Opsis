@@ -1,4 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  closestCenter,
+  DndContext,
+  DragOverlay,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+  type DragStartEvent,
+} from "@dnd-kit/core";
+import {
+  arrayMove,
+  rectSortingStrategy,
+  SortableContext,
+  useSortable,
+} from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { invoke } from "@tauri-apps/api/core";
 import { buildMediaUrl } from "../media";
@@ -11,6 +28,9 @@ interface SeriesViewProps {
   onOpenVolume: (volumeId: number) => void;
   onSplitVolume: (volumeId: number) => void;
   onSetSeriesCover: (imageId: number | null) => void;
+  onRenameSeries: (series: LibraryItemDto) => void;
+  onRenameVolume: (volume: VolumeDto) => void;
+  onReorderVolumes: (orderedVolumes: VolumeDto[]) => void;
 }
 
 const MIN_CARD_WIDTH = 180;
@@ -18,24 +38,28 @@ const GAP = 16;
 const CARD_BODY_HEIGHT = 60;
 const ROW_PADDING = 16;
 
-function ChapterCard({
+function ChapterCardVisual({
   volume,
   platform,
   thumbHeight,
   seriesCoverImageId,
   canSplit,
+  isOverlay = false,
   onOpenVolume,
   onSplitVolume,
   onSetSeriesCover,
+  onRenameVolume,
 }: {
   volume: VolumeDto;
   platform?: string;
   thumbHeight: number;
   seriesCoverImageId: number | null;
   canSplit: boolean;
+  isOverlay?: boolean;
   onOpenVolume: (volumeId: number) => void;
   onSplitVolume: (volumeId: number) => void;
   onSetSeriesCover: (imageId: number | null) => void;
+  onRenameVolume: (volume: VolumeDto) => void;
 }) {
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -48,27 +72,28 @@ function ChapterCard({
 
   return (
     <article
-      className="collection-card"
-      onClick={() => onOpenVolume(volume.id)}
+      className={`collection-card ${isOverlay ? "is-drag-overlay" : ""}`}
+      onClick={() => {
+        if (!isOverlay) onOpenVolume(volume.id);
+      }}
       role="button"
-      tabIndex={0}
+      tabIndex={isOverlay ? -1 : 0}
       onKeyDown={(e) => {
+        if (isOverlay) return;
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           onOpenVolume(volume.id);
         }
       }}
     >
-      <div
-        className="collection-cover"
-        style={{ height: `${thumbHeight}px` }}
-      >
+      <div className="collection-cover" style={{ height: `${thumbHeight}px` }}>
         {coverId && !imgFailed ? (
           <img
             src={buildMediaUrl("thumb", coverId, platform)}
             alt={volume.folderName}
             loading="lazy"
             decoding="async"
+            draggable={false}
             onError={() => setImgFailed(true)}
           />
         ) : (
@@ -88,40 +113,51 @@ function ChapterCard({
           </span>
         )}
 
-        <div
-          className="card-hover-actions"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            className="cover-btn"
-            onClick={() => onOpenVolume(volume.id)}
-            title="Abrir capítulo en modo Detallada"
+        {!isOverlay && (
+          <div
+            className="card-hover-actions"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
           >
-            Abrir
-          </button>
-          {coverId !== null && (
-            <button
-              className={`cover-btn ${isSeriesCover ? "active" : ""}`}
-              onClick={() => onSetSeriesCover(isSeriesCover ? null : coverId)}
-              title={
-                isSeriesCover
-                  ? "Restablecer portada de la serie a automática"
-                  : "Usar la portada de este capítulo como portada de la serie"
-              }
-            >
-              ★ Serie
-            </button>
-          )}
-          {canSplit && (
             <button
               className="cover-btn"
-              onClick={() => onSplitVolume(volume.id)}
-              title="Separar de esta serie como carpeta independiente"
+              onClick={() => onOpenVolume(volume.id)}
+              title="Abrir capítulo en modo Detallada"
             >
-              Separar
+              Abrir
             </button>
-          )}
-        </div>
+            <button
+              className="cover-btn"
+              onClick={() => onRenameVolume(volume)}
+              title="Renombrar capítulo (solo en Opsis)"
+              aria-label={`Renombrar ${volume.folderName}`}
+            >
+              ✎
+            </button>
+            {coverId !== null && (
+              <button
+                className={`cover-btn ${isSeriesCover ? "active" : ""}`}
+                onClick={() => onSetSeriesCover(isSeriesCover ? null : coverId)}
+                title={
+                  isSeriesCover
+                    ? "Restablecer portada de la serie a automática"
+                    : "Usar la portada de este capítulo como portada de la serie"
+                }
+              >
+                ★ Serie
+              </button>
+            )}
+            {canSplit && (
+              <button
+                className="cover-btn"
+                onClick={() => onSplitVolume(volume.id)}
+                title="Separar de esta serie como carpeta independiente"
+              >
+                Separar
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="collection-body chapter-body">
@@ -137,6 +173,37 @@ function ChapterCard({
   );
 }
 
+function SortableChapterCard({
+  volume,
+  ...rest
+}: {
+  volume: VolumeDto;
+  platform?: string;
+  thumbHeight: number;
+  seriesCoverImageId: number | null;
+  canSplit: boolean;
+  onOpenVolume: (volumeId: number) => void;
+  onSplitVolume: (volumeId: number) => void;
+  onSetSeriesCover: (imageId: number | null) => void;
+  onRenameVolume: (volume: VolumeDto) => void;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
+    useSortable({ id: volume.id });
+
+  const style: React.CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    opacity: isDragging ? 0.35 : 1,
+    touchAction: "none",
+  };
+
+  return (
+    <div ref={setNodeRef} style={style} {...attributes} {...listeners}>
+      <ChapterCardVisual volume={volume} {...rest} />
+    </div>
+  );
+}
+
 export function SeriesView({
   series,
   volumes,
@@ -144,9 +211,19 @@ export function SeriesView({
   onOpenVolume,
   onSplitVolume,
   onSetSeriesCover,
+  onRenameSeries,
+  onRenameVolume,
+  onReorderVolumes,
 }: SeriesViewProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState(1000);
+  const [activeDragId, setActiveDragId] = useState<number | null>(null);
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: { distance: 8 },
+    })
+  );
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -160,6 +237,36 @@ export function SeriesView({
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+
+  const sortableIds = useMemo(() => volumes.map((v) => v.id), [volumes]);
+
+  const activeDragVolume = useMemo(
+    () =>
+      activeDragId !== null
+        ? volumes.find((v) => v.id === activeDragId) ?? null
+        : null,
+    [activeDragId, volumes]
+  );
+
+  const handleDragStart = (event: DragStartEvent) => {
+    setActiveDragId(Number(event.active.id));
+  };
+
+  const handleDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    setActiveDragId(null);
+    if (!over || active.id === over.id) return;
+
+    const oldIndex = volumes.findIndex((v) => v.id === Number(active.id));
+    const newIndex = volumes.findIndex((v) => v.id === Number(over.id));
+    if (oldIndex === -1 || newIndex === -1 || oldIndex === newIndex) return;
+
+    const reordered = arrayMove(volumes, oldIndex, newIndex).map((v, idx) => ({
+      ...v,
+      orderIndex: idx,
+    }));
+    onReorderVolumes(reordered);
+  };
 
   const columns = useMemo(() => {
     const inner = Math.max(containerWidth - 40, MIN_CARD_WIDTH);
@@ -215,6 +322,13 @@ export function SeriesView({
       <div className="library-toolbar">
         <div className="library-toolbar-left">
           <h1 className="screen-title">{series.displayName}</h1>
+          <button
+            className="btn btn-xs"
+            onClick={() => onRenameSeries(series)}
+            title="Renombrar serie (solo en Opsis)"
+          >
+            ✎ Renombrar
+          </button>
           <span className="screen-count">
             {volumes.length} capítulos · {series.totalImages} imágenes
           </span>
@@ -237,60 +351,91 @@ export function SeriesView({
           <h3>Esta serie no tiene capítulos disponibles</h3>
         </div>
       ) : (
-        <div ref={scrollRef} className="view-scroll collection-scroll">
-          {useVirtual ? (
-            <div
-              className="virtual-canvas"
-              style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
-            >
-              {virtualRows.map((vRow) => {
-                const rowStart = vRow.index * columns;
-                const rowItems = volumes.slice(rowStart, rowStart + columns);
-                return (
-                  <div
-                    key={vRow.key}
-                    className="virtual-row"
-                    style={{
-                      transform: `translateY(${vRow.start}px)`,
-                      gridTemplateColumns: `repeat(${columns}, ${cardWidth}px)`,
-                      gap: `${GAP}px`,
-                    }}
-                  >
-                    {rowItems.map((vol) => (
-                      <ChapterCard
-                        key={vol.id}
-                        volume={vol}
-                        platform={platform}
-                        thumbHeight={thumbHeight}
-                        seriesCoverImageId={series.coverImageId}
-                        canSplit={volumes.length > 1}
-                        onOpenVolume={onOpenVolume}
-                        onSplitVolume={onSplitVolume}
-                        onSetSeriesCover={onSetSeriesCover}
-                      />
-                    ))}
-                  </div>
-                );
-              })}
+        <DndContext
+          sensors={sensors}
+          collisionDetection={closestCenter}
+          onDragStart={handleDragStart}
+          onDragEnd={handleDragEnd}
+          onDragCancel={() => setActiveDragId(null)}
+        >
+          <SortableContext items={sortableIds} strategy={rectSortingStrategy}>
+            <div ref={scrollRef} className="view-scroll collection-scroll">
+              {useVirtual ? (
+                <div
+                  className="virtual-canvas"
+                  style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
+                >
+                  {virtualRows.map((vRow) => {
+                    const rowStart = vRow.index * columns;
+                    const rowItems = volumes.slice(rowStart, rowStart + columns);
+                    return (
+                      <div
+                        key={vRow.key}
+                        className="virtual-row"
+                        style={{
+                          transform: `translateY(${vRow.start}px)`,
+                          gridTemplateColumns: `repeat(${columns}, ${cardWidth}px)`,
+                          gap: `${GAP}px`,
+                        }}
+                      >
+                        {rowItems.map((vol) => (
+                          <SortableChapterCard
+                            key={vol.id}
+                            volume={vol}
+                            platform={platform}
+                            thumbHeight={thumbHeight}
+                            seriesCoverImageId={series.coverImageId}
+                            canSplit={volumes.length > 1}
+                            onOpenVolume={onOpenVolume}
+                            onSplitVolume={onSplitVolume}
+                            onSetSeriesCover={onSetSeriesCover}
+                            onRenameVolume={onRenameVolume}
+                          />
+                        ))}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="collection-grid">
+                  {volumes.map((vol) => (
+                    <SortableChapterCard
+                      key={vol.id}
+                      volume={vol}
+                      platform={platform}
+                      thumbHeight={220}
+                      seriesCoverImageId={series.coverImageId}
+                      canSplit={volumes.length > 1}
+                      onOpenVolume={onOpenVolume}
+                      onSplitVolume={onSplitVolume}
+                      onSetSeriesCover={onSetSeriesCover}
+                      onRenameVolume={onRenameVolume}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
-          ) : (
-            <div className="collection-grid">
-              {volumes.map((vol) => (
-                <ChapterCard
-                  key={vol.id}
-                  volume={vol}
+          </SortableContext>
+
+          <DragOverlay>
+            {activeDragVolume ? (
+              <div style={{ width: useVirtual ? `${cardWidth}px` : "210px" }}>
+                <ChapterCardVisual
+                  volume={activeDragVolume}
                   platform={platform}
-                  thumbHeight={220}
+                  thumbHeight={useVirtual ? thumbHeight : 220}
                   seriesCoverImageId={series.coverImageId}
-                  canSplit={volumes.length > 1}
-                  onOpenVolume={onOpenVolume}
-                  onSplitVolume={onSplitVolume}
-                  onSetSeriesCover={onSetSeriesCover}
+                  canSplit={false}
+                  isOverlay
+                  onOpenVolume={() => {}}
+                  onSplitVolume={() => {}}
+                  onSetSeriesCover={() => {}}
+                  onRenameVolume={() => {}}
                 />
-              ))}
-            </div>
-          )}
-        </div>
+              </div>
+            ) : null}
+          </DragOverlay>
+        </DndContext>
       )}
     </div>
   );

@@ -16,8 +16,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::db::Database;
 use crate::file_ops::{
-    build_plan, execute_plan, list_batches, revert_batch, BatchExecutionResultDto,
-    BatchSummaryDto, FileOpPlanDto, FileOpPlanRequest,
+    build_plan, delete_images_permanently as delete_images_permanently_impl, execute_plan,
+    list_batches, revert_batch, BatchExecutionResultDto, BatchSummaryDto, DeleteResultDto,
+    FileOpPlanDto, FileOpPlanRequest,
 };
 use crate::models::{
     AppInfoDto, AppSettingsDto, ImageDto, LibraryDto, LibraryItemDto, ScanProgressPayload,
@@ -78,6 +79,58 @@ fn set_startup_auto_scan_root(
 #[tauri::command]
 fn remove_library(state: State<'_, AppState>, library_id: i64) -> Result<(), String> {
     state.db.remove_library(library_id).map_err(Into::into)
+}
+
+#[tauri::command]
+fn reorder_series(state: State<'_, AppState>, ordered_series_ids: Vec<i64>) -> Result<(), String> {
+    state
+        .db
+        .reorder_series(&ordered_series_ids)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+fn rename_series(
+    state: State<'_, AppState>,
+    series_id: i64,
+    new_name: String,
+) -> Result<String, String> {
+    state
+        .db
+        .rename_series(series_id, &new_name)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+fn rename_volume(
+    state: State<'_, AppState>,
+    volume_id: i64,
+    new_name: String,
+) -> Result<String, String> {
+    state
+        .db
+        .rename_volume(volume_id, &new_name)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+fn reorder_volumes(
+    state: State<'_, AppState>,
+    series_id: i64,
+    ordered_volume_ids: Vec<i64>,
+) -> Result<(), String> {
+    state
+        .db
+        .reorder_volumes(series_id, &ordered_volume_ids)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+fn delete_images_permanently(
+    state: State<'_, AppState>,
+    image_ids: Vec<i64>,
+) -> Result<DeleteResultDto, String> {
+    delete_images_permanently_impl(&state.db, &image_ids).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -375,6 +428,11 @@ pub fn run() {
             get_app_settings,
             set_startup_auto_scan_root,
             remove_library,
+            reorder_series,
+            rename_series,
+            rename_volume,
+            reorder_volumes,
+            delete_images_permanently,
             list_series,
             list_volumes,
             list_images,

@@ -322,7 +322,7 @@ impl Database {
                         s.grouping_locked
                  FROM series s
                  JOIN libraries l ON l.id = s.library_id
-                 ORDER BY s.display_name COLLATE NOCASE ASC, s.id ASC",
+                 ORDER BY s.sort_order ASC, s.display_name COLLATE NOCASE ASC, s.id ASC",
             )?;
             let rows = stmt
                 .query_map([], |row| {
@@ -804,6 +804,122 @@ impl Database {
         })
     }
 
+    /// Persists a manual drag-and-drop order for series/folders in Biblioteca (`sort_order = 0..n`).
+    pub fn reorder_series(&self, ordered_series_ids: &[i64]) -> Result<(), OpsisError> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let mut stmt = tx.prepare("UPDATE series SET sort_order = ?1 WHERE id = ?2")?;
+            for (idx, &series_id) in ordered_series_ids.iter().enumerate() {
+                stmt.execute(params![idx as i64, series_id])?;
+            }
+            drop(stmt);
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Renames a series logically inside SQLite without modifying folders on disk.
+    /// Sets `grouping_locked = 1` so future incremental scans never overwrite the user's name.
+    pub fn rename_series(&self, series_id: i64, new_name: &str) -> Result<String, OpsisError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(OpsisError::InvalidPath(
+                "El nombre de la serie no puede estar vacío.".into(),
+            ));
+        }
+        self.with_conn(|conn| {
+            let updated = conn.execute(
+                "UPDATE series SET display_name = ?1, grouping_locked = 1 WHERE id = ?2",
+                params![trimmed, series_id],
+            )?;
+            if updated == 0 {
+                return Err(OpsisError::InvalidPath(
+                    "No se encontró la serie seleccionada.".into(),
+                ));
+            }
+            Ok(trimmed.to_string())
+        })
+    }
+
+    /// Renames a chapter/volume logically inside SQLite (`volumes.folder_name`) without modifying
+    /// folders on disk. Locks the parent series (`grouping_locked = 1`) so future re-scans never
+    /// regroup or reorder it based on the changed logical name.
+    pub fn rename_volume(&self, volume_id: i64, new_name: &str) -> Result<String, OpsisError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(OpsisError::InvalidPath(
+                "El nombre del capítulo no puede estar vacío.".into(),
+            ));
+        }
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let series_id: Option<i64> = tx
+                .query_row(
+                    "SELECT series_id FROM volumes WHERE id = ?1",
+                    params![volume_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(sid) = series_id else {
+                return Err(OpsisError::InvalidPath(
+                    "No se encontró el capítulo seleccionado.".into(),
+                ));
+            };
+            tx.execute(
+                "UPDATE volumes SET folder_name = ?1 WHERE id = ?2",
+                params![trimmed, volume_id],
+            )?;
+            tx.execute(
+                "UPDATE series SET grouping_locked = 1 WHERE id = ?1",
+                params![sid],
+            )?;
+            tx.commit()?;
+            Ok(trimmed.to_string())
+        })
+    }
+
+    /// Persists a manual drag-and-drop order for volumes/chapters inside a series (`order_index = 0..n`).
+    /// Sets `grouping_locked = 1` on the series so future re-scans never revert the manual order.
+    pub fn reorder_volumes(
+        &self,
+        series_id: i64,
+        ordered_volume_ids: &[i64],
+    ) -> Result<(), OpsisError> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let existing: HashSet<i64> = {
+                let mut stmt = tx.prepare("SELECT id FROM volumes WHERE series_id = ?1")?;
+                let rows = stmt.query_map(params![series_id], |r| r.get::<_, i64>(0))?;
+                rows.collect::<Result<HashSet<_>, _>>()?
+            };
+            if existing.len() != ordered_volume_ids.len() {
+                return Err(OpsisError::InvalidPath(
+                    "La lista de capítulos no coincide con los volúmenes de la serie".into(),
+                ));
+            }
+            for &vid in ordered_volume_ids {
+                if !existing.contains(&vid) {
+                    return Err(OpsisError::InvalidPath(format!(
+                        "El capítulo {} no pertenece a la serie {}",
+                        vid, series_id
+                    )));
+                }
+            }
+            for (pos, &volume_id) in ordered_volume_ids.iter().enumerate() {
+                tx.execute(
+                    "UPDATE volumes SET order_index = ?1 WHERE id = ?2 AND series_id = ?3",
+                    params![pos as i64, volume_id, series_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE series SET grouping_locked = 1 WHERE id = ?1",
+                params![series_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Triggers conservative automatic grouping of sequential folders in a library.
     /// Respects all series with `grouping_locked = 1`.
     pub fn regroup_library(&self, library_id: i64) -> Result<usize, OpsisError> {
@@ -830,6 +946,11 @@ fn reindex_series_volumes_tx(tx: &rusqlite::Transaction<'_>, series_id: i64) -> 
         pa.index_value
             .unwrap_or(u64::MAX)
             .cmp(&pb.index_value.unwrap_or(u64::MAX))
+            .then_with(|| {
+                pa.index_end_value
+                    .unwrap_or(u64::MAX)
+                    .cmp(&pb.index_end_value.unwrap_or(u64::MAX))
+            })
             .then_with(|| pa.index_suffix.cmp(&pb.index_suffix))
             .then_with(|| fold_ascii_lower(&a.1).cmp(&fold_ascii_lower(&b.1)))
     });
@@ -847,8 +968,8 @@ fn reindex_series_volumes_tx(tx: &rusqlite::Transaction<'_>, series_id: i64) -> 
 /// (`grouping_locked = 0`).
 ///
 /// A group is only formed when **2 or more volumes** share `(parent_context, normalized_base)`
-/// AND have **distinct** sequence indices. This prevents merging unrelated folders or
-/// nested folders like `Obra/Tomo 1/Cap 01` and `Obra/Tomo 2/Cap 01`.
+/// AND have **distinct** sequence indices (primary, end, suffix). This prevents merging
+/// unrelated folders or nested folders like `Obra/Tomo 1/Cap 01` and `Obra/Tomo 2/Cap 01`.
 pub fn auto_group_library_series_tx(
     tx: &rusqlite::Transaction<'_>,
     library_id: i64,
@@ -860,6 +981,7 @@ pub fn auto_group_library_series_tx(
         folder_name: String,
         display_base: String,
         index_value: u64,
+        index_end_value: u64,
         index_suffix: Option<char>,
     }
 
@@ -885,6 +1007,7 @@ pub fn auto_group_library_series_tx(
         let Some(idx_val) = parsed.index_value else {
             continue;
         };
+        let idx_end = parsed.index_end_value.unwrap_or(idx_val);
         let key = (parent_context, parsed.normalized_base);
         buckets.entry(key).or_default().push(EligibleVolume {
             volume_id: vid,
@@ -892,6 +1015,7 @@ pub fn auto_group_library_series_tx(
             folder_name,
             display_base: parsed.display_base,
             index_value: idx_val,
+            index_end_value: idx_end,
             index_suffix: parsed.index_suffix,
         });
     }
@@ -901,10 +1025,10 @@ pub fn auto_group_library_series_tx(
         if items.len() < 2 {
             continue;
         }
-        // Require distinct sequence indices to reduce false positives.
-        let distinct_indices: HashSet<(u64, Option<char>)> = items
+        // Require distinct sequence indices/ranges to reduce false positives.
+        let distinct_indices: HashSet<(u64, u64, Option<char>)> = items
             .iter()
-            .map(|i| (i.index_value, i.index_suffix))
+            .map(|i| (i.index_value, i.index_end_value, i.index_suffix))
             .collect();
         if distinct_indices.len() < 2 {
             continue;
@@ -913,6 +1037,7 @@ pub fn auto_group_library_series_tx(
         items.sort_by(|a, b| {
             a.index_value
                 .cmp(&b.index_value)
+                .then_with(|| a.index_end_value.cmp(&b.index_end_value))
                 .then_with(|| a.index_suffix.cmp(&b.index_suffix))
                 .then_with(|| fold_ascii_lower(&a.folder_name).cmp(&fold_ascii_lower(&b.folder_name)))
         });
@@ -1138,5 +1263,73 @@ mod tests {
             db.get_app_settings().unwrap().startup_auto_scan_library_id,
             None
         );
+    }
+
+    #[test]
+    fn reorders_and_renames_series_and_reorders_volumes() {
+        let db = Database::open_in_memory().unwrap();
+        let lib_id = db.upsert_library("Lib", "/lib").unwrap();
+        let (s1, s2, v1, v2) = db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO series (library_id, display_name, normalized_key, parent_context, sort_order, created_at)
+                     VALUES (?1, 'Alpha', 'alpha', '', 0, 0)",
+                    params![lib_id],
+                )?;
+                let s1 = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO series (library_id, display_name, normalized_key, parent_context, sort_order, created_at)
+                     VALUES (?1, 'Beta', 'beta', '', 1, 0)",
+                    params![lib_id],
+                )?;
+                let s2 = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO volumes (series_id, folder_path, folder_name, order_index, file_count)
+                     VALUES (?1, '/lib/Alpha/Cap 1', 'Cap 1', 0, 0)",
+                    params![s1],
+                )?;
+                let v1 = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO volumes (series_id, folder_path, folder_name, order_index, file_count)
+                     VALUES (?1, '/lib/Alpha/Cap 2', 'Cap 2', 1, 0)",
+                    params![s1],
+                )?;
+                let v2 = conn.last_insert_rowid();
+                Ok((s1, s2, v1, v2))
+            })
+            .unwrap();
+
+        // Reorder series: Beta before Alpha
+        db.reorder_series(&[s2, s1]).unwrap();
+        let items = db.list_library_items().unwrap();
+        assert_eq!(items[0].series_id, s2);
+        assert_eq!(items[1].series_id, s1);
+
+        // Rename series trims input, rejects empty, and locks grouping
+        assert!(db.rename_series(s1, "   ").is_err());
+        let saved = db.rename_series(s1, "  Mi Serie Nueva  ").unwrap();
+        assert_eq!(saved, "Mi Serie Nueva");
+        let items = db.list_library_items().unwrap();
+        let alpha = items.iter().find(|i| i.series_id == s1).unwrap();
+        assert_eq!(alpha.display_name, "Mi Serie Nueva");
+        assert!(alpha.grouping_locked);
+
+        // Reorder volumes inside s1
+        db.reorder_volumes(s1, &[v2, v1]).unwrap();
+        let vols = db.list_volumes(s1).unwrap();
+        assert_eq!(vols[0].id, v2);
+        assert_eq!(vols[0].order_index, 0);
+        assert_eq!(vols[1].id, v1);
+        assert_eq!(vols[1].order_index, 1);
+        assert!(db.reorder_volumes(s1, &[v2]).is_err());
+
+        // Rename volume trims input, rejects empty, and keeps parent series locked
+        assert!(db.rename_volume(v1, "   ").is_err());
+        assert!(db.rename_volume(999_999, "Inexistente").is_err());
+        let saved_vol = db.rename_volume(v1, "  Capítulo 1 - Revisado  ").unwrap();
+        assert_eq!(saved_vol, "Capítulo 1 - Revisado");
+        let vols_after = db.list_volumes(s1).unwrap();
+        let renamed_vol = vols_after.iter().find(|v| v.id == v1).unwrap();
+        assert_eq!(renamed_vol.folder_name, "Capítulo 1 - Revisado");
     }
 }

@@ -543,7 +543,11 @@ fn ensure_series_and_volume(
                 "INSERT INTO series (
                     library_id, display_name, normalized_key, parent_context,
                     is_auto_grouped, grouping_locked, sort_order, created_at
-                ) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, ?5)",
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, 0, 0,
+                    COALESCE((SELECT MAX(sort_order) + 1 FROM series), 0),
+                    ?5
+                )",
                 params![
                     library_id,
                     folder_name,
@@ -790,5 +794,66 @@ mod tests {
         assert_eq!(r_delta.added_folders, 1);
         assert_eq!(r_delta.added_images, 3);
         assert_eq!(r_delta.skipped_unchanged, 3);
+    }
+
+    #[test]
+    fn groups_intermediate_and_multi_chapter_folders_in_correct_order() {
+        let tmp = TempDir::new().unwrap();
+        for folder in [
+            "acuaman 2 -El legado",
+            "acuaman 1 -El legado",
+            "obra cap 3 final",
+            "obra cap 1-2 final",
+            "vacaciones 2023 playa",
+            "cumpleanos 2024 casa",
+        ] {
+            let p = tmp.path().join(folder);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("01.png"), tiny_png()).unwrap();
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let cancel = AtomicBool::new(false);
+        scan_library(&db, tmp.path(), &cancel, false, |_| {}).unwrap();
+
+        let libs = db.list_libraries().unwrap();
+        let series = db.list_series(libs[0].id).unwrap();
+        assert_eq!(series.len(), 4, "series: {:?}", series);
+
+        let acuaman = series
+            .iter()
+            .find(|s| s.normalized_key == "acuaman # el legado")
+            .expect("acuaman series");
+        assert!(acuaman.is_auto_grouped);
+        assert_eq!(acuaman.volume_count, 2);
+        let ac_vols = db.list_volumes(acuaman.id).unwrap();
+        assert_eq!(ac_vols[0].folder_name, "acuaman 1 -El legado");
+        assert_eq!(ac_vols[1].folder_name, "acuaman 2 -El legado");
+
+        let obra = series
+            .iter()
+            .find(|s| s.normalized_key == "obra cap # final")
+            .expect("obra series");
+        assert!(obra.is_auto_grouped);
+        assert_eq!(obra.volume_count, 2);
+        let ob_vols = db.list_volumes(obra.id).unwrap();
+        assert_eq!(ob_vols[0].folder_name, "obra cap 1-2 final");
+        assert_eq!(ob_vols[1].folder_name, "obra cap 3 final");
+
+        // Now add "acuaman 1 y 2 -El legado" and "acuaman 3 -El legado" in a separate library
+        let tmp2 = TempDir::new().unwrap();
+        for folder in ["acuaman 3 -El legado", "acuaman 1 y 2 -El legado"] {
+            let p = tmp2.path().join(folder);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("01.png"), tiny_png()).unwrap();
+        }
+        let db2 = Database::open_in_memory().unwrap();
+        scan_library(&db2, tmp2.path(), &cancel, false, |_| {}).unwrap();
+        let libs2 = db2.list_libraries().unwrap();
+        let series2 = db2.list_series(libs2[0].id).unwrap();
+        assert_eq!(series2.len(), 1);
+        let v2 = db2.list_volumes(series2[0].id).unwrap();
+        assert_eq!(v2[0].folder_name, "acuaman 1 y 2 -El legado");
+        assert_eq!(v2[1].folder_name, "acuaman 3 -El legado");
     }
 }

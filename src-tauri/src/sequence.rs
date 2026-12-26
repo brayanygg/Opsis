@@ -25,7 +25,9 @@ pub struct ParsedFolderSequence {
     pub display_base: String,
     pub normalized_base: String,
     pub index_value: Option<u64>,
+    pub index_end_value: Option<u64>,
     pub index_suffix: Option<char>,
+    pub chapters: Vec<u64>,
     pub is_grouped_candidate: bool,
 }
 
@@ -617,15 +619,252 @@ pub fn sort_and_score_names(file_names: &[String]) -> (Vec<(usize, ParsedImageNa
     (parsed, clamped)
 }
 
-/// Parses a folder name to detect sequential grouping candidates.
-///
-/// Examples:
-/// - `"fotos playa 1"` -> `normalized_base: "fotos playa"`, `index_value: Some(1)`
-/// - `"fotos playa 2"` -> `normalized_base: "fotos playa"`, `index_value: Some(2)`
-/// - `"Obra Vol. 02"`  -> `normalized_base: "obra"`, `index_value: Some(2)`
-/// - `"Tomo II"`       -> `normalized_base: "tomo"`, `index_value: Some(2)`
-/// - `"Parte B"`       -> `normalized_base: "parte"`, `index_value: Some(2)`
-/// - `"01"`            -> NOT a grouping candidate (no base text)
+/// Normalizes a folder text segment into lowercase, accent-folded, space-separated words.
+fn normalize_skeleton_part(raw: &str) -> String {
+    let folded = fold_ascii_lower(raw);
+    let mut out = String::with_capacity(folded.len());
+    let mut last_was_space = true;
+    for ch in folded.chars() {
+        if is_separator(ch) || ch.is_whitespace() {
+            if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_was_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+#[derive(Debug, Clone)]
+struct FolderChapterBlock {
+    start_byte: usize,
+    end_byte: usize,
+    chapters: Vec<u64>,
+    sub_suffix: Option<char>,
+    is_multi: bool,
+}
+
+/// Checks if `rest` begins with a chapter connector (`y`, `e`, `&`, `,`, `-`, `al`, `a`)
+/// followed by optional spaces and a digit, returning `(connector_len_bytes, is_range)`.
+fn match_chapter_connector(rest: &str) -> Option<(usize, bool)> {
+    let folded_chars: Vec<(usize, char)> = rest.char_indices().collect();
+    if folded_chars.is_empty() {
+        return None;
+    }
+
+    let mut ci = 0;
+    while ci < folded_chars.len() && folded_chars[ci].1.is_whitespace() {
+        ci += 1;
+    }
+    if ci >= folded_chars.len() {
+        return None;
+    }
+
+    let is_range;
+    let first_ch = folded_chars[ci].1;
+    if matches!(first_ch, '&' | ',' | '-') {
+        is_range = first_ch == '-';
+        ci += 1;
+    } else if first_ch.is_ascii_alphabetic() {
+        let word_start = folded_chars[ci].0;
+        let mut w_end = ci;
+        while w_end < folded_chars.len() && folded_chars[w_end].1.is_ascii_alphabetic() {
+            w_end += 1;
+        }
+        let word_end_byte = if w_end < folded_chars.len() {
+            folded_chars[w_end].0
+        } else {
+            rest.len()
+        };
+        let word_lower = fold_ascii_lower(&rest[word_start..word_end_byte]);
+        if !matches!(word_lower.as_str(), "y" | "e" | "al" | "a") {
+            return None;
+        }
+        // Require whitespace before alphabetic connectors to avoid splitting words like "1a".
+        if ci == 0 || !folded_chars[ci - 1].1.is_whitespace() {
+            return None;
+        }
+        is_range = matches!(word_lower.as_str(), "al" | "a");
+        ci = w_end;
+        // Require whitespace after alphabetic connectors before next number.
+        if ci >= folded_chars.len() || !folded_chars[ci].1.is_whitespace() {
+            return None;
+        }
+    } else {
+        return None;
+    }
+
+    while ci < folded_chars.len() && folded_chars[ci].1.is_whitespace() {
+        ci += 1;
+    }
+    if ci < folded_chars.len() && folded_chars[ci].1.is_ascii_digit() {
+        Some((folded_chars[ci].0, is_range))
+    } else {
+        None
+    }
+}
+
+/// Scans `trimmed` for numeric tokens and multi-chapter conjunction/range blocks
+/// (e.g., `1`, `02`, `1 y 2`, `1-2`, `1 & 2`, `01, 02`, `01 al 02`).
+fn find_folder_chapter_blocks(trimmed: &str) -> Vec<FolderChapterBlock> {
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let len = trimmed.len();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        if !chars[i].1.is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+
+        // Skip numbers glued inside an alphabetic word (e.g. `mp4` or `h264`),
+        // unless it's a glued trailing suffix handled later.
+        let prev_is_alpha = i > 0 && chars[i - 1].1.is_alphabetic();
+        if prev_is_alpha {
+            // Still advance past the digit run.
+            while i < chars.len() && chars[i].1.is_ascii_digit() {
+                i += 1;
+            }
+            continue;
+        }
+
+        let block_start = chars[i].0;
+        let mut cur = i;
+        let mut chapters = Vec::new();
+        let mut is_multi = false;
+        let mut sub_suffix = None;
+        let mut block_end = block_start;
+        let mut valid_block = true;
+
+        loop {
+            let num_start = chars[cur].0;
+            while cur < chars.len() && chars[cur].1.is_ascii_digit() {
+                cur += 1;
+            }
+            let num_end = if cur < chars.len() {
+                chars[cur].0
+            } else {
+                len
+            };
+            let Ok(num) = trimmed[num_start..num_end].parse::<u64>() else {
+                valid_block = false;
+                break;
+            };
+
+            // Skip optional decimal fraction like `3.5` (keep `3` as integer chapter key).
+            if cur + 1 < chars.len()
+                && chars[cur].1 == '.'
+                && chars[cur + 1].1.is_ascii_digit()
+            {
+                cur += 1;
+                while cur < chars.len() && chars[cur].1.is_ascii_digit() {
+                    cur += 1;
+                }
+            }
+
+            // Optional single-letter suffix (e.g. `2a`, `2b`) if followed by boundary.
+            if cur < chars.len() && chars[cur].1.is_ascii_alphabetic() {
+                let next_is_boundary =
+                    cur + 1 == chars.len() || is_separator(chars[cur + 1].1);
+                if next_is_boundary {
+                    if chapters.is_empty() {
+                        sub_suffix = Some(chars[cur].1.to_ascii_lowercase());
+                    }
+                    cur += 1;
+                } else {
+                    // Glued to a word like `1ro` or `2da`: not a clean standalone index.
+                    valid_block = false;
+                    while cur < chars.len() && chars[cur].1.is_alphanumeric() {
+                        cur += 1;
+                    }
+                    break;
+                }
+            }
+
+            block_end = if cur < chars.len() {
+                chars[cur].0
+            } else {
+                len
+            };
+            chapters.push(num);
+
+            // Check if followed by a conjunction/range connector + another number.
+            let tail = &trimmed[block_end..];
+            if let Some((advance_bytes, is_range)) = match_chapter_connector(tail) {
+                let next_byte = block_end + advance_bytes;
+                let Some(next_ci) = chars.iter().position(|&(bp, _)| bp == next_byte) else {
+                    break;
+                };
+                // Parse the next integer directly to handle ranges cleanly.
+                let mut n_cur = next_ci;
+                let n_start = chars[n_cur].0;
+                while n_cur < chars.len() && chars[n_cur].1.is_ascii_digit() {
+                    n_cur += 1;
+                }
+                let n_end = if n_cur < chars.len() {
+                    chars[n_cur].0
+                } else {
+                    len
+                };
+                if let Ok(next_num) = trimmed[n_start..n_end].parse::<u64>() {
+                    is_multi = true;
+                    if is_range && next_num > num && next_num - num <= 200 {
+                        for mid in (num + 1)..next_num {
+                            chapters.push(mid);
+                        }
+                    }
+                    // Continue loop from `next_ci` so chained ranges/lists like `1, 2 y 3` also work.
+                    cur = next_ci;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        if valid_block && !chapters.is_empty() {
+            chapters.sort_unstable();
+            chapters.dedup();
+            blocks.push(FolderChapterBlock {
+                start_byte: block_start,
+                end_byte: block_end,
+                chapters,
+                sub_suffix,
+                is_multi,
+            });
+        }
+
+        i = cur.max(i + 1);
+    }
+
+    blocks
+}
+
+/// Builds a readable suggested series name by removing the detected chapter/range block
+/// and tidying extra whitespace around it.
+fn build_display_base(raw_before: &str, raw_after: &str) -> String {
+    let before = raw_before.trim_end_matches(|c: char| c.is_whitespace() || c == '_');
+    let after = raw_after.trim_start_matches(|c: char| c.is_whitespace() || c == '_');
+    let before = before.trim_end_matches(|c: char| c == '-').trim_end();
+
+    if before.is_empty() {
+        return after.trim_start_matches(|c: char| is_separator(c)).trim().to_string();
+    }
+    if after.is_empty() {
+        return before.trim().to_string();
+    }
+    format!("{} {}", before, after).trim().to_string()
+}
+
+/// Parses a folder name to detect sequential grouping candidates, supporting:
+/// - Trailing indices: `"fotos playa 1"`, `"Obra Vol. 02"`, `"Tomo II"`, `"Parte B"`
+/// - Intermediate indices: `"acuaman 1 -El legado"`, `"acuaman 2 -El legado"`
+/// - Multi-chapter blocks / ranges: `"acuaman 1 y 2 -El legado"`, `"obra cap 1-2 final"`,
+///   `"obra 01 & 02"`, `"obra 01, 02"`, `"obra 01 al 02"`
+/// - Pure numeric folders (`"01"`) are NOT grouping candidates.
 pub fn parse_folder_sequence(folder_name: &str) -> ParsedFolderSequence {
     let trimmed = folder_name.trim();
     if trimmed.is_empty() {
@@ -633,53 +872,87 @@ pub fn parse_folder_sequence(folder_name: &str) -> ParsedFolderSequence {
             display_base: String::new(),
             normalized_base: String::new(),
             index_value: None,
+            index_end_value: None,
             index_suffix: None,
+            chapters: Vec::new(),
             is_grouped_candidate: false,
         };
     }
 
-    // Split from the end into raw base + trailing token (with separators preserved for trimming).
+    // 1. Detect numeric indices or multi-chapter/range blocks in ANY position.
+    let blocks = find_folder_chapter_blocks(trimmed);
+    if !blocks.is_empty() {
+        // Prefer the last multi-chapter range block if present, otherwise the last numeric block.
+        let chosen = blocks
+            .iter()
+            .rev()
+            .find(|b| b.is_multi)
+            .unwrap_or_else(|| blocks.last().unwrap());
+
+        let raw_before = &trimmed[..chosen.start_byte];
+        let raw_after = &trimmed[chosen.end_byte..];
+        let norm_after = normalize_skeleton_part(raw_after);
+
+        if norm_after.is_empty() {
+            // Trailing index/range (e.g. "fotos playa 1", "fotos playa 1 y 2", "Obra Vol. 01").
+            let trimmed_before = raw_before.trim_end_matches(is_separator);
+            let stripped_base = strip_trailing_folder_keyword(trimmed_before);
+            let norm_before = normalize_skeleton_part(stripped_base);
+            if !norm_before.is_empty() && norm_before.chars().any(|c| c.is_alphabetic()) {
+                let first = chosen.chapters.first().copied();
+                let last = chosen.chapters.last().copied();
+                return ParsedFolderSequence {
+                    display_base: stripped_base.trim().to_string(),
+                    normalized_base: norm_before,
+                    index_value: first,
+                    index_end_value: last,
+                    index_suffix: chosen.sub_suffix,
+                    chapters: chosen.chapters.clone(),
+                    is_grouped_candidate: true,
+                };
+            }
+        } else {
+            // Intermediate or leading index/range (e.g. "acuaman 1 -El legado", "obra cap 1-2 final").
+            let norm_before = normalize_skeleton_part(raw_before);
+            let has_alpha =
+                norm_before.chars().any(|c| c.is_alphabetic())
+                    || norm_after.chars().filter(|c| c.is_alphabetic()).count() >= 2;
+            if has_alpha {
+                let skeleton = if norm_before.is_empty() {
+                    format!("# {}", norm_after)
+                } else {
+                    format!("{} # {}", norm_before, norm_after)
+                };
+                let display = build_display_base(raw_before, raw_after);
+                let first = chosen.chapters.first().copied();
+                let last = chosen.chapters.last().copied();
+                return ParsedFolderSequence {
+                    display_base: display,
+                    normalized_base: skeleton,
+                    index_value: first,
+                    index_end_value: last,
+                    index_suffix: chosen.sub_suffix,
+                    chapters: chosen.chapters.clone(),
+                    is_grouped_candidate: true,
+                };
+            }
+        }
+    }
+
+    // 2. Fallback for glued trailing digits (`playa1` / `cap02`) or Roman/letter suffixes.
     let trimmed_end = trimmed.trim_end_matches(is_separator);
     let Some(split_pos) = trimmed_end.rfind(|c: char| is_separator(c)) else {
-        // Check glued trailing digits like `playa1` / `cap02`
         return parse_glued_folder_suffix(trimmed_end);
     };
 
     let raw_base = trimmed_end[..split_pos].trim_end_matches(is_separator);
-    let raw_tail = &trimmed_end[split_pos..].trim_start_matches(is_separator);
+    let raw_tail = trimmed_end[split_pos..].trim_start_matches(is_separator);
 
     if raw_base.is_empty() || raw_tail.is_empty() {
         return no_group_candidate(trimmed);
     }
 
-    // Parse trailing arabic digits (with optional single-letter suffix like `2a`).
     let tail_folded = fold_ascii_lower(raw_tail);
-    let digit_len = tail_folded.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digit_len > 0 {
-        let rest = &tail_folded[digit_len..];
-        let suffix = if rest.is_empty() {
-            None
-        } else if rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic() {
-            Some(rest.as_bytes()[0] as char)
-        } else {
-            return no_group_candidate(trimmed);
-        };
-        let Ok(index_val) = tail_folded[..digit_len].parse::<u64>() else {
-            return no_group_candidate(trimmed);
-        };
-        let stripped_base = strip_trailing_folder_keyword(raw_base);
-        let norm = fold_ascii_lower(stripped_base).trim().to_string();
-        if norm.is_empty() {
-            return no_group_candidate(trimmed);
-        }
-        return ParsedFolderSequence {
-            display_base: stripped_base.trim().to_string(),
-            normalized_base: norm,
-            index_value: Some(index_val),
-            index_suffix: suffix,
-            is_grouped_candidate: true,
-        };
-    }
 
     // Check trailing Roman numeral (only if preceded by separator, e.g. `Obra II`, `Tomo IV`).
     if let Some(roman_val) = parse_roman_numeral(&tail_folded) {
@@ -690,7 +963,9 @@ pub fn parse_folder_sequence(folder_name: &str) -> ParsedFolderSequence {
                 display_base: stripped_base.trim().to_string(),
                 normalized_base: norm,
                 index_value: Some(roman_val),
+                index_end_value: Some(roman_val),
                 index_suffix: None,
+                chapters: vec![roman_val],
                 is_grouped_candidate: true,
             };
         }
@@ -713,7 +988,9 @@ pub fn parse_folder_sequence(folder_name: &str) -> ParsedFolderSequence {
                     display_base: stripped_base.trim().to_string(),
                     normalized_base: norm,
                     index_value: Some(idx),
+                    index_end_value: Some(idx),
                     index_suffix: Some(letter),
+                    chapters: vec![idx],
                     is_grouped_candidate: true,
                 };
             }
@@ -747,7 +1024,9 @@ fn parse_glued_folder_suffix(trimmed: &str) -> ParsedFolderSequence {
         display_base: base.to_string(),
         normalized_base: norm,
         index_value: Some(idx),
+        index_end_value: Some(idx),
         index_suffix: None,
+        chapters: vec![idx],
         is_grouped_candidate: true,
     }
 }
@@ -773,7 +1052,9 @@ fn no_group_candidate(original: &str) -> ParsedFolderSequence {
         display_base: original.to_string(),
         normalized_base: fold_ascii_lower(original),
         index_value: None,
+        index_end_value: None,
         index_suffix: None,
+        chapters: Vec::new(),
         is_grouped_candidate: false,
     }
 }
@@ -907,5 +1188,53 @@ mod tests {
         assert!(g1.is_grouped_candidate);
         assert_eq!(g1.normalized_base, "playa");
         assert_eq!(g1.index_value, Some(1));
+    }
+
+    #[test]
+    fn groups_intermediate_indices_and_multi_chapter_ranges() {
+        // Case 1: intermediate index with shared subtitle
+        let a1 = parse_folder_sequence("acuaman 1 -El legado");
+        let a2 = parse_folder_sequence("acuaman 2 -El legado");
+        assert!(a1.is_grouped_candidate && a2.is_grouped_candidate);
+        assert_eq!(a1.normalized_base, "acuaman # el legado");
+        assert_eq!(a2.normalized_base, "acuaman # el legado");
+        assert_eq!(a1.chapters, vec![1]);
+        assert_eq!(a2.chapters, vec![2]);
+
+        // Case 2: conjunction ("1 y 2") and single ("3")
+        let m12 = parse_folder_sequence("acuaman 1 y 2 -El legado");
+        let m3 = parse_folder_sequence("acuaman 3 -El legado");
+        assert!(m12.is_grouped_candidate && m3.is_grouped_candidate);
+        assert_eq!(m12.normalized_base, "acuaman # el legado");
+        assert_eq!(m3.normalized_base, "acuaman # el legado");
+        assert_eq!(m12.chapters, vec![1, 2]);
+        assert_eq!(m12.index_value, Some(1));
+        assert_eq!(m12.index_end_value, Some(2));
+        assert_eq!(m3.chapters, vec![3]);
+        assert_eq!(m3.index_value, Some(3));
+        assert_eq!(m3.index_end_value, Some(3));
+
+        // Case 3: dash range and other connectors
+        let r1 = parse_folder_sequence("obra cap 1-2 final");
+        let r2 = parse_folder_sequence("obra cap 3 final");
+        assert_eq!(r1.normalized_base, "obra cap # final");
+        assert_eq!(r2.normalized_base, "obra cap # final");
+        assert_eq!(r1.chapters, vec![1, 2]);
+        assert_eq!(r2.chapters, vec![3]);
+
+        let amp = parse_folder_sequence("acuaman 01 & 02 -El legado");
+        let comma = parse_folder_sequence("acuaman 01, 02 -El legado");
+        let al = parse_folder_sequence("acuaman 01 al 02 -El legado");
+        assert_eq!(amp.normalized_base, "acuaman # el legado");
+        assert_eq!(comma.normalized_base, "acuaman # el legado");
+        assert_eq!(al.normalized_base, "acuaman # el legado");
+        assert_eq!(amp.chapters, vec![1, 2]);
+        assert_eq!(comma.chapters, vec![1, 2]);
+        assert_eq!(al.chapters, vec![1, 2]);
+
+        // Unrelated folders with different skeletons must NOT share normalized_base
+        let u1 = parse_folder_sequence("vacaciones 2023 playa");
+        let u2 = parse_folder_sequence("cumpleanos 2024 casa");
+        assert_ne!(u1.normalized_base, u2.normalized_base);
     }
 }

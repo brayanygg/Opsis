@@ -94,6 +94,138 @@ pub struct BatchExecutionResultDto {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteResultDto {
+    pub deleted_count: usize,
+    pub failed_count: usize,
+    pub deleted_image_ids: Vec<i64>,
+    pub affected_volume_ids: Vec<i64>,
+    pub errors: Vec<String>,
+}
+
+/// Permanently deletes the specified images from disk and SQLite.
+/// This operation is irreversible and is not recorded in the undo journal.
+/// Updates `volumes.file_count` and clears dangling `cover_image_id` references so
+/// covers automatically fall back to the first remaining image.
+pub fn delete_images_permanently(
+    db: &Database,
+    image_ids: &[i64],
+) -> Result<DeleteResultDto, OpsisError> {
+    let unique_ids: Vec<i64> = {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for &id in image_ids {
+            if seen.insert(id) {
+                out.push(id);
+            }
+        }
+        out
+    };
+
+    if unique_ids.is_empty() {
+        return Ok(DeleteResultDto {
+            deleted_count: 0,
+            failed_count: 0,
+            deleted_image_ids: Vec::new(),
+            affected_volume_ids: Vec::new(),
+            errors: Vec::new(),
+        });
+    }
+
+    let targets: Vec<(i64, i64, String, String)> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, volume_id, file_path, file_name FROM images WHERE id = ?1",
+        )?;
+        let mut list = Vec::new();
+        for &id in &unique_ids {
+            if let Some(row) = stmt
+                .query_row(params![id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .optional()?
+            {
+                list.push(row);
+            }
+        }
+        Ok(list)
+    })?;
+
+    let mut deleted_ids: Vec<i64> = Vec::new();
+    let mut affected_volumes: HashSet<i64> = HashSet::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut failed_count = 0usize;
+
+    for (id, volume_id, file_path, file_name) in targets {
+        let native = to_native_path(&file_path);
+        match fs::remove_file(&native) {
+            Ok(()) => {
+                deleted_ids.push(id);
+                affected_volumes.insert(volume_id);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // File is already absent on disk; remove stale DB record and report notice.
+                deleted_ids.push(id);
+                affected_volumes.insert(volume_id);
+                errors.push(format!(
+                    "{}: el archivo ya no existía en disco (registro eliminado de Opsis).",
+                    file_name
+                ));
+            }
+            Err(err) => {
+                failed_count += 1;
+                errors.push(format!("{}: no se pudo eliminar ({}).", file_name, err));
+            }
+        }
+    }
+
+    if !deleted_ids.is_empty() {
+        db.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            for &id in &deleted_ids {
+                tx.execute(
+                    "UPDATE volumes SET cover_image_id = NULL WHERE cover_image_id = ?1",
+                    params![id],
+                )?;
+                tx.execute(
+                    "UPDATE series SET cover_image_id = NULL WHERE cover_image_id = ?1",
+                    params![id],
+                )?;
+                tx.execute("DELETE FROM images WHERE id = ?1", params![id])?;
+            }
+            for &vid in &affected_volumes {
+                let count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM images WHERE volume_id = ?1",
+                    params![vid],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "UPDATE volumes SET file_count = ?1 WHERE id = ?2",
+                    params![count, vid],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+    }
+
+    let mut affected_volume_ids: Vec<i64> = affected_volumes.into_iter().collect();
+    affected_volume_ids.sort_unstable();
+
+    Ok(DeleteResultDto {
+        deleted_count: deleted_ids.len(),
+        failed_count,
+        deleted_image_ids: deleted_ids,
+        affected_volume_ids,
+        errors,
+    })
+}
+
 /// Validates a single filename component for cross-platform (Windows + Linux) safety.
 /// Returns `(blocking_errors, warnings)`.
 pub fn validate_filename_portable(file_name: &str) -> (Vec<String>, Vec<String>) {
@@ -1369,5 +1501,67 @@ mod tests {
         assert_eq!(rev.failed, 0);
         assert!(!staged.exists());
         assert_eq!(fs::read(&orig).unwrap(), payload);
+    }
+
+    #[test]
+    fn deletes_images_permanently_updates_count_and_resets_cover() {
+        let tmp = TempDir::new().unwrap();
+        let f1 = tmp.path().join("01.png");
+        let f2 = tmp.path().join("02.png");
+        fs::write(&f1, b"img1").unwrap();
+        fs::write(&f2, b"img2").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let lib_id = db.upsert_library("Lib", &normalize_path_str(tmp.path())).unwrap();
+        let (sid, vid, id1, id2) = db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO series (library_id, display_name, normalized_key, parent_context, created_at)
+                     VALUES (?1, 'Test', 'test', '', 0)",
+                    params![lib_id],
+                )?;
+                let sid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO volumes (series_id, folder_path, folder_name, file_count)
+                     VALUES (?1, ?2, 'Test', 2)",
+                    params![sid, normalize_path_str(tmp.path())],
+                )?;
+                let vid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO images (volume_id, file_path, file_name, extension, size_bytes, mtime_ms,
+                        natural_sort_key, sort_index, content_fingerprint, thumb_cache_key, format_status)
+                     VALUES (?1, ?2, '01.png', 'png', 4, 1, '01.png', 0, 'h1', 'h1', 'ok')",
+                    params![vid, normalize_path_str(&f1)],
+                )?;
+                let i1 = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO images (volume_id, file_path, file_name, extension, size_bytes, mtime_ms,
+                        natural_sort_key, sort_index, content_fingerprint, thumb_cache_key, format_status)
+                     VALUES (?1, ?2, '02.png', 'png', 4, 1, '02.png', 1, 'h2', 'h2', 'ok')",
+                    params![vid, normalize_path_str(&f2)],
+                )?;
+                let i2 = conn.last_insert_rowid();
+                Ok((sid, vid, i1, i2))
+            })
+            .unwrap();
+
+        // Set f1 as manual cover for both volume and series
+        db.set_volume_cover(vid, Some(id1)).unwrap();
+        db.set_series_cover(sid, Some(id1)).unwrap();
+
+        let res = delete_images_permanently(&db, &[id1]).unwrap();
+        assert_eq!(res.deleted_count, 1);
+        assert_eq!(res.failed_count, 0);
+        assert!(!f1.exists());
+        assert!(f2.exists());
+
+        let vols = db.list_volumes(sid).unwrap();
+        assert_eq!(vols[0].file_count, 1);
+        assert_eq!(vols[0].cover_image_id, None);
+        assert_eq!(vols[0].effective_cover_image_id, Some(id2));
+
+        let series = db.list_series(lib_id).unwrap();
+        assert_eq!(series[0].cover_image_id, None);
+        assert_eq!(series[0].effective_cover_image_id, Some(id2));
     }
 }

@@ -184,3 +184,11 @@ export interface BatchExecutionResultDto {
   failed: number;
   errors: string[];
 }
+
+export interface DeleteResultDto {
+  deletedCount: number;
+  failedCount: number;
+  deletedImageIds: number[];
+  affectedVolumeIds: number[];
+  errors: string[];
+}

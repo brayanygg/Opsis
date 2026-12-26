@@ -4,9 +4,11 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import { CascadeView } from "./components/CascadeView";
+import { ConfirmDeleteModal } from "./components/ConfirmDeleteModal";
 import { DetailView } from "./components/DetailView";
 import { FileOpsModal } from "./components/FileOpsModal";
 import { LibraryView } from "./components/LibraryView";
+import { RenameSeriesModal } from "./components/RenameSeriesModal";
 import { SeriesView } from "./components/SeriesView";
 import { ThumbnailsView } from "./components/ThumbnailsView";
 import { useIdleMouse } from "./hooks/useIdleMouse";
@@ -15,6 +17,7 @@ import type {
   AppSettingsDto,
   BatchSummaryDto,
   CacheStatsDto,
+  DeleteResultDto,
   ImageDto,
   LibraryDto,
   LibraryItemDto,
@@ -52,8 +55,15 @@ export default function App() {
 
   const [followSymlinks, setFollowSymlinks] = useState(false);
   const [mergeSelection, setMergeSelection] = useState<number[]>([]);
+  const [renameTarget, setRenameTarget] = useState<LibraryItemDto | null>(null);
+  const [renameVolumeTarget, setRenameVolumeTarget] = useState<VolumeDto | null>(null);
+  const [selectedImageIds, setSelectedImageIds] = useState<Set<number>>(new Set());
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [showFileOps, setShowFileOps] = useState(false);
   const [recentBatches, setRecentBatches] = useState<BatchSummaryDto[]>([]);
+
+  const pendingDetailPageRef = useRef<"first" | "last">("first");
 
   const [isScanning, setIsScanning] = useState(false);
   const [progress, setProgress] = useState<ScanProgressPayload | null>(null);
@@ -204,7 +214,7 @@ export default function App() {
               setIsScanning(false);
               setAutoScanStatus({
                 kind: "warn",
-                text: "Carpeta de auto-escaneo no disponible",
+                text: "Fuente de auto-escaneo no disponible",
               });
             }
           }
@@ -273,7 +283,7 @@ export default function App() {
               // Non-intrusive warning when startup root is temporarily disconnected/unmounted.
               setAutoScanStatus({
                 kind: "warn",
-                text: "Carpeta de auto-escaneo no disponible",
+                text: "Fuente de auto-escaneo no disponible",
               });
             } else if (payload.message) {
               setErrorMsg(payload.message);
@@ -300,6 +310,20 @@ export default function App() {
     return volumes.find((v) => v.id === navigation.volumeId) ?? null;
   }, [navigation, volumes]);
 
+  const { prevVolume, nextVolume } = useMemo(() => {
+    if (navigation.screen !== "viewer") {
+      return { prevVolume: null, nextVolume: null };
+    }
+    const currentVolumeIdx = volumes.findIndex((v) => v.id === navigation.volumeId);
+    return {
+      prevVolume: currentVolumeIdx > 0 ? volumes[currentVolumeIdx - 1] : null,
+      nextVolume:
+        currentVolumeIdx >= 0 && currentVolumeIdx < volumes.length - 1
+          ? volumes[currentVolumeIdx + 1]
+          : null,
+    };
+  }, [navigation, volumes]);
+
   // Load volumes whenever entering series or viewer screen.
   useEffect(() => {
     if (navigation.screen === "library") {
@@ -316,7 +340,19 @@ export default function App() {
       setImages([]);
       return;
     }
-    refreshImages(navigation.volumeId).catch((e) => setErrorMsg(String(e)));
+    let cancelled = false;
+    refreshImages(navigation.volumeId)
+      .then((list) => {
+        if (cancelled) return;
+        if (pendingDetailPageRef.current === "last") {
+          setDetailIndex(Math.max(0, list.length - 1));
+          pendingDetailPageRef.current = "first";
+        }
+      })
+      .catch((e) => setErrorMsg(String(e)));
+    return () => {
+      cancelled = true;
+    };
   }, [navigation, refreshImages]);
 
   // Strict contextual visibility of [Detallada, Cascada, Miniaturas] and Fullscreen button.
@@ -330,26 +366,46 @@ export default function App() {
     }
   }, [isFullscreen, showViewerControls, applyWindowFullscreen]);
 
+  const clearImageSelection = useCallback(() => {
+    setSelectedImageIds(new Set());
+    setSelectionMode(false);
+    setShowDeleteConfirm(false);
+  }, []);
+
   const goToLibrary = useCallback(() => {
     if (isFullscreen) applyWindowFullscreen(false);
     setShowFileOps(false);
+    clearImageSelection();
     setNavigation({ screen: "library" });
-  }, [isFullscreen, applyWindowFullscreen]);
+  }, [isFullscreen, applyWindowFullscreen, clearImageSelection]);
 
   const goToSeries = useCallback(
     (seriesId: number) => {
       if (isFullscreen) applyWindowFullscreen(false);
       setShowFileOps(false);
+      clearImageSelection();
       setNavigation({ screen: "series", seriesId });
     },
-    [isFullscreen, applyWindowFullscreen]
+    [isFullscreen, applyWindowFullscreen, clearImageSelection]
   );
 
-  const openVolume = useCallback((seriesId: number, volumeId: number) => {
-    setViewMode("detail"); // Always default to Detallada when opening a chapter/folder.
-    setDetailIndex(0);
-    setNavigation({ screen: "viewer", seriesId, volumeId });
-  }, []);
+  const openVolume = useCallback(
+    (
+      seriesId: number,
+      volumeId: number,
+      options?: { preserveFullscreen?: boolean; initialPage?: "first" | "last" }
+    ) => {
+      if (!options?.preserveFullscreen && isFullscreen) {
+        applyWindowFullscreen(false);
+      }
+      clearImageSelection();
+      pendingDetailPageRef.current = options?.initialPage ?? "first";
+      setViewMode("detail"); // Always default to Detallada when opening a chapter/folder.
+      setDetailIndex(0);
+      setNavigation({ screen: "viewer", seriesId, volumeId });
+    },
+    [isFullscreen, applyWindowFullscreen, clearImageSelection]
+  );
 
   const openLibraryItem = useCallback(
     (item: LibraryItemDto) => {
@@ -383,12 +439,24 @@ export default function App() {
       }
 
       if (e.key === "Escape") {
-        if (showFileOps) {
+        if (showDeleteConfirm) {
+          e.preventDefault();
+          setShowDeleteConfirm(false);
+        } else if (renameVolumeTarget) {
+          e.preventDefault();
+          setRenameVolumeTarget(null);
+        } else if (renameTarget) {
+          e.preventDefault();
+          setRenameTarget(null);
+        } else if (showFileOps) {
           e.preventDefault();
           setShowFileOps(false);
         } else if (isFullscreen) {
           e.preventDefault();
           applyWindowFullscreen(false);
+        } else if (selectionMode) {
+          e.preventDefault();
+          clearImageSelection();
         } else if (navigation.screen === "viewer") {
           e.preventDefault();
           handleBackFromViewer();
@@ -399,7 +467,7 @@ export default function App() {
         return;
       }
 
-      if (!showViewerControls) return;
+      if (!showViewerControls || showDeleteConfirm || renameTarget || renameVolumeTarget || showFileOps) return;
 
       if (e.key === "F11" || (e.key.toLowerCase() === "f" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
         e.preventDefault();
@@ -415,11 +483,16 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    showDeleteConfirm,
+    renameTarget,
+    renameVolumeTarget,
     showFileOps,
     isFullscreen,
+    selectionMode,
     navigation.screen,
     showViewerControls,
     applyWindowFullscreen,
+    clearImageSelection,
     handleBackFromViewer,
     goToLibrary,
     toggleFullscreen,
@@ -432,7 +505,7 @@ export default function App() {
       const selected = await open({
         directory: true,
         multiple: false,
-        title: "Seleccionar carpeta madre de imágenes (Bulk)",
+        title: "Seleccionar carpeta para importar",
       });
       if (!selected || typeof selected !== "string") return;
       autoScanInFlightRef.current = false;
@@ -550,27 +623,111 @@ export default function App() {
     }
   };
 
-  const handleReorderDrop = async (sourceId: number, targetId: number) => {
+  const handleReorderSeries = async (orderedItems: LibraryItemDto[]) => {
+    setLibraryItems(orderedItems);
+    try {
+      await invoke("reorder_series", {
+        orderedSeriesIds: orderedItems.map((i) => i.seriesId),
+      });
+    } catch (e) {
+      setErrorMsg(String(e));
+      await refreshLibraryData();
+    }
+  };
+
+  const handleConfirmRenameSeries = async (newName: string) => {
+    if (!renameTarget) return;
+    await invoke("rename_series", {
+      seriesId: renameTarget.seriesId,
+      newName,
+    });
+    setRenameTarget(null);
+    await refreshLibraryData();
+  };
+
+  const handleConfirmRenameVolume = async (newName: string) => {
+    if (!renameVolumeTarget) return;
+    const saved = await invoke<string>("rename_volume", {
+      volumeId: renameVolumeTarget.id,
+      newName,
+    });
+    const seriesId = renameVolumeTarget.seriesId;
+    setVolumes((prev) =>
+      prev.map((v) =>
+        v.id === renameVolumeTarget.id ? { ...v, folderName: saved } : v
+      )
+    );
+    setRenameVolumeTarget(null);
+    await refreshVolumes(seriesId);
+    await refreshLibraryData();
+  };
+
+  const handleReorderVolumes = async (orderedVolumes: VolumeDto[]) => {
+    if (navigation.screen === "library") return;
+    setVolumes(orderedVolumes);
+    try {
+      await invoke("reorder_volumes", {
+        seriesId: navigation.seriesId,
+        orderedVolumeIds: orderedVolumes.map((v) => v.id),
+      });
+      await refreshLibraryData();
+    } catch (e) {
+      setErrorMsg(String(e));
+      await refreshVolumes(navigation.seriesId);
+    }
+  };
+
+  const handleReorderImages = async (orderedImages: ImageDto[]) => {
     if (navigation.screen !== "viewer") return;
-    const current = [...images];
-    const fromIdx = current.findIndex((i) => i.id === sourceId);
-    const toIdx = current.findIndex((i) => i.id === targetId);
-    if (fromIdx === -1 || toIdx === -1) return;
-
-    const [moved] = current.splice(fromIdx, 1);
-    current.splice(toIdx, 0, moved);
-    setImages(current);
-
+    setImages(orderedImages);
     try {
       await invoke("reorder_images", {
         volumeId: navigation.volumeId,
-        orderedImageIds: current.map((i) => i.id),
+        orderedImageIds: orderedImages.map((i) => i.id),
       });
       await refreshVolumes(navigation.seriesId);
       await refreshLibraryData();
     } catch (e) {
       setErrorMsg(String(e));
       await refreshImages(navigation.volumeId);
+    }
+  };
+
+  const handleConfirmDeleteSelected = async () => {
+    if (navigation.screen !== "viewer" || selectedImageIds.size === 0) return;
+    const ids = Array.from(selectedImageIds);
+    try {
+      const result = await invoke<DeleteResultDto>("delete_images_permanently", {
+        imageIds: ids,
+      });
+      clearImageSelection();
+      const updatedImages = await refreshImages(navigation.volumeId);
+      await refreshVolumes(navigation.seriesId);
+      await refreshLibraryData();
+      if (updatedImages.length > 0 && detailIndex >= updatedImages.length) {
+        setDetailIndex(updatedImages.length - 1);
+      } else if (updatedImages.length === 0) {
+        setDetailIndex(0);
+      }
+      if (result.failedCount > 0) {
+        setErrorMsg(
+          `Se eliminaron ${result.deletedCount} imágenes y fallaron ${result.failedCount}: ${result.errors.join(" ")}`
+        );
+      } else {
+        setScanToast(
+          result.deletedCount === 1
+            ? "1 imagen eliminada permanentemente."
+            : `${result.deletedCount} imágenes eliminadas permanentemente.`
+        );
+        scheduleToastClear(6000);
+      }
+      if (result.errors.length > 0 && result.failedCount === 0) {
+        setScanToast(result.errors.join(" "));
+        scheduleToastClear(7000);
+      }
+    } catch (e) {
+      setShowDeleteConfirm(false);
+      setErrorMsg(String(e));
     }
   };
 
@@ -692,6 +849,14 @@ export default function App() {
                 <>
                   <span className="crumb-sep">/</span>
                   <span className="crumb is-current">{activeVolume.folderName}</span>
+                  <button
+                    className="btn-tiny"
+                    onClick={() => setRenameVolumeTarget(activeVolume)}
+                    title="Renombrar capítulo (solo en Opsis)"
+                    aria-label={`Renombrar capítulo ${activeVolume.folderName}`}
+                  >
+                    ✎
+                  </button>
                 </>
               )}
             </nav>
@@ -827,6 +992,8 @@ export default function App() {
             onRegroupLibrary={handleRegroupLibrary}
             onSetStartupAutoScan={handleSetStartupAutoScan}
             onOpenItem={openLibraryItem}
+            onRenameSeries={setRenameTarget}
+            onReorderSeries={handleReorderSeries}
             onToggleMergeSelection={toggleMergeSelection}
             onMergeSelected={handleMergeSelected}
             onClearMergeSelection={() => setMergeSelection([])}
@@ -842,6 +1009,9 @@ export default function App() {
             onOpenVolume={(volumeId) => openVolume(activeSeries.seriesId, volumeId)}
             onSplitVolume={handleSplitVolume}
             onSetSeriesCover={handleSetSeriesCover}
+            onRenameSeries={setRenameTarget}
+            onRenameVolume={setRenameVolumeTarget}
+            onReorderVolumes={handleReorderVolumes}
           />
         )}
 
@@ -922,6 +1092,26 @@ export default function App() {
                 }
                 volumeCoverImageId={activeVolume?.coverImageId ?? null}
                 seriesCoverImageId={activeSeries?.coverImageId ?? null}
+                prevVolumeName={prevVolume?.folderName ?? null}
+                onPrevVolume={
+                  prevVolume
+                    ? () =>
+                        openVolume(navigation.seriesId, prevVolume.id, {
+                          preserveFullscreen: true,
+                          initialPage: "last",
+                        })
+                    : undefined
+                }
+                nextVolumeName={nextVolume?.folderName ?? null}
+                onNextVolume={
+                  nextVolume
+                    ? () =>
+                        openVolume(navigation.seriesId, nextVolume.id, {
+                          preserveFullscreen: true,
+                          initialPage: "first",
+                        })
+                    : undefined
+                }
                 onChangeIndex={setDetailIndex}
                 onBack={handleBackFromViewer}
                 onSetVolumeCover={handleSetVolumeCover}
@@ -943,11 +1133,18 @@ export default function App() {
                 platform={platform}
                 volumeCoverImageId={activeVolume?.coverImageId ?? null}
                 seriesCoverImageId={activeSeries?.coverImageId ?? null}
+                selectedImageIds={selectedImageIds}
+                selectionMode={selectionMode}
+                onChangeSelection={(nextIds, mode) => {
+                  setSelectedImageIds(nextIds);
+                  setSelectionMode(mode);
+                }}
+                onRequestDeleteSelected={() => setShowDeleteConfirm(true)}
                 onOpenDetail={(idx) => {
                   setDetailIndex(idx);
                   setViewMode("detail");
                 }}
-                onReorderDrop={handleReorderDrop}
+                onReorderImages={handleReorderImages}
                 onSetVolumeCover={handleSetVolumeCover}
                 onSetSeriesCover={handleSetSeriesCover}
               />
@@ -976,6 +1173,34 @@ export default function App() {
           onClose={() => setShowFileOps(false)}
           onCompleted={handleAfterFileOps}
           onRevertBatch={handleRevertBatch}
+        />
+      )}
+
+      {renameTarget && (
+        <RenameSeriesModal
+          currentName={renameTarget.displayName}
+          onCancel={() => setRenameTarget(null)}
+          onConfirm={handleConfirmRenameSeries}
+        />
+      )}
+
+      {renameVolumeTarget && (
+        <RenameSeriesModal
+          currentName={renameVolumeTarget.folderName}
+          title="Renombrar capítulo"
+          subtitle="Solo cambia el nombre visible en Opsis; no modifica la carpeta en disco."
+          placeholder="Nombre del capítulo"
+          emptyError="El nombre del capítulo no puede estar vacío."
+          onCancel={() => setRenameVolumeTarget(null)}
+          onConfirm={handleConfirmRenameVolume}
+        />
+      )}
+
+      {showDeleteConfirm && (
+        <ConfirmDeleteModal
+          count={selectedImageIds.size}
+          onCancel={() => setShowDeleteConfirm(false)}
+          onConfirm={handleConfirmDeleteSelected}
         />
       )}
     </div>
